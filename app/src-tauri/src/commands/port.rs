@@ -93,15 +93,15 @@ impl PortOwnershipCache {
         }
 
         let listening: HashSet<u32> = ports.iter().map(|port| port.pid).collect();
-        for pid in listening {
+        for &pid in &listening {
             if pid_owner.contains_key(&pid) {
                 continue;
             }
             let ours = |o: &Origin| o.is_this_procman() || o.is_left_behind();
-            let origin = Origin::of(pid).filter(ours);
-            let starter =
-                |r: &&PortOwnerRoot| origin.as_ref().is_some_and(|o| o.script_id == r.script_id);
-            let Some(root) = roots.iter().find(starter) else {
+            let Some(origin) = Origin::of(pid).filter(ours) else {
+                continue;
+            };
+            let Some(root) = roots.iter().find(|r| r.script_id == origin.script_id) else {
                 continue;
             };
             // A daemon that moved elsewhere is more likely a shared tool the script woke up than
@@ -114,7 +114,11 @@ impl PortOwnershipCache {
             // by hand, in turn.
             let runs_for_somebody_else = collect_owned_pids(pid, &pid_pgid, &children)
                 .into_iter()
-                .any(|below| Origin::of(below) != origin && ProcessIdentity::of(below).is_some());
+                .any(|below| match Origin::of(below) {
+                    Some(o) => o.script_id != origin.script_id || !ours(&o),
+                    // A server's own helpers often have no proof either.
+                    None => listening.contains(&below),
+                });
             if !runs_for_somebody_else {
                 pid_owner.insert(pid, (root.project_id.clone(), root.script_id.clone()));
             }

@@ -1,13 +1,14 @@
 // Proof of origin: which procman started a process, and for which script.
 //
 // Every script starts with one extra environment variable, and everything it starts inherits it.
-// That is the only link left once a server detaches from the script's process tree (Gradle and
-// Maven daemons), so it decides whether procman may end such a process. Working in the same folder
-// or listening on the same port proves nothing: the user's own servers do both.
+// That is the only link left once a server detaches from the script's process tree, as a Gradle
+// daemon does, so it decides whether procman may end such a process. Working in the same folder or
+// listening on the same port proves nothing: the user's own servers do both.
 //
 // The environment cannot be read for Apple's own binaries, for other users' processes, and for
 // programs that overwrite it to change their title (nginx, PostgreSQL, Redis). They have no proof
-// and are left alone; if they hold a script's port, that shows up as a port conflict.
+// of their own; if there is none further up either, they are left alone. If they hold a script's
+// port, that shows up as a port conflict.
 
 use std::ffi::{c_int, OsString};
 use std::os::unix::ffi::OsStringExt;
@@ -68,9 +69,9 @@ impl Origin {
     /// What started a process, if that can be proven.
     ///
     /// Task runners like Turborepo pass on only the variables they know, so the variable of a
-    /// parent counts for what runs below it. It does not if the parent is a daemon: Gradle's gives
-    /// what it runs the environment of whoever asked for it, so a server without the variable was
-    /// started by hand.
+    /// parent counts for what runs below it. It does not if that parent takes requests from
+    /// anybody: a Gradle daemon and VS Code give what they run the environment of whoever asked,
+    /// so a server without the variable was started by hand.
     pub(crate) fn of(pid: u32) -> Option<Self> {
         let parent = |pid: &u32| Some(bsd_info(*pid)?.pbi_ppid);
         let up_to_procman: Vec<u32> = std::iter::successors(Some(pid), parent)
@@ -83,10 +84,11 @@ impl Origin {
         for pid in up_to_procman {
             let args = read_args_and_env(pid).unwrap_or_default();
             if let Some(origin) = variable(&args, STARTED_BY).and_then(Self::parse) {
-                return (!lacks_the_variable || !is_daemon(pid)).then_some(origin);
+                return (!lacks_the_variable || !takes_requests(pid)).then_some(origin);
             }
-            // Without a PATH, the environment is hidden.
-            lacks_the_variable |= variable(&args, "PATH").is_some();
+            // Without a HOME, the environment is hidden. PATH would not do, because it can also be
+            // an argument, as in `sh -c "PATH=… server"`.
+            lacks_the_variable |= variable(&args, "HOME").is_some();
         }
         None
     }
@@ -111,24 +113,69 @@ impl Origin {
     }
 }
 
-/// Whether a process was started by hand: an interactive shell gives every command a process group
-/// of its own. Editors and tmux hand the environment they were started with on to such shells, so
-/// there it does not tell who started something. procman's own terminal does not count; it has one
-/// while it is being developed.
+/// Whether a process was started by hand: in a terminal, an interactive shell gives every command a
+/// process group. Editors and tmux hand the environment they were started with on to such shells,
+/// so there it does not tell who started something. The terminals that procman gives its scripts
+/// do not count, nor does the one that procman itself has while it is being developed.
 fn is_shell_job(pid: u32) -> bool {
-    let (Some(info), Some(procman)) = (bsd_info(pid), bsd_info(std::process::id())) else {
+    let Some(info) = bsd_info(pid) else {
         return false;
     };
-    ![NO_TERMINAL, procman.e_tdev].contains(&info.e_tdev) && info.pbi_pgid != session_of(pid)
+    let session_of = |pid| unsafe { libc::getsid(pid as c_int) as u32 };
+    let parent_of = |pid| bsd_info(pid).map(|info| info.pbi_ppid);
+    let (procman, session) = (std::process::id(), session_of(pid));
+    let in_procmans_terminal =
+        session == session_of(procman) || parent_of(session) == Some(procman);
+    // Terminals themselves and tools that restart a server, such as air, make groups as well. If
+    // whoever made it is gone, it may have been a shell.
+    let made_by_a_shell = |group| {
+        parent_of(group).is_none_or(|parent| parent == 1 || has_job_control(parent) != Some(false))
+    };
+    info.e_tdev != NO_TERMINAL && !in_procmans_terminal && made_by_a_shell(info.pbi_pgid)
 }
 
-/// Whether a process has left whoever started it for good.
-fn is_daemon(pid: u32) -> bool {
-    bsd_info(pid).is_some_and(|info| info.pbi_ppid == 1) && session_of(pid) == pid
+/// Whether a process is a shell that takes its terminal back from the commands it runs. The system
+/// stops whoever does that, unless it ignores SIGTTOU.
+fn has_job_control(pid: u32) -> Option<bool> {
+    // The libc crate lacks `struct kinfo_proc` from macOS's sys/sysctl.h. It has 648 bytes, with
+    // the ignored signals (`kp_proc.p_sigignore`) in the four from 232 on.
+    let mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as c_int,
+    ];
+    let info = sysctl(mib, 648)?;
+    let ignored = u32::from_ne_bytes(*info.get(232..)?.first_chunk()?);
+    Some(ignored & (1 << (libc::SIGTTOU - 1)) != 0)
 }
 
-fn session_of(pid: u32) -> u32 {
-    unsafe { libc::getsid(pid as c_int) as u32 }
+/// Whether anybody can ask a process for something: it has left whoever started it, and listens on
+/// a port or on a socket file.
+fn takes_requests(pid: u32) -> bool {
+    let Some(info) = bsd_info(pid).filter(|info| info.pbi_ppid == 1) else {
+        return false;
+    };
+    let no_file: libc::proc_fdinfo = unsafe { std::mem::zeroed() };
+    let mut files = vec![no_file; info.pbi_nfiles as usize];
+    let (to, size) = (
+        files.as_mut_ptr().cast(),
+        files.len() * size_of_val(&no_file),
+    );
+    unsafe { libc::proc_pidinfo(pid as c_int, libc::PROC_PIDLISTFDS, 0, to, size as c_int) };
+    let is_socket = |file: &&libc::proc_fdinfo| file.proc_fdtype == libc::PROX_FDTYPE_SOCKET as u32;
+    let mut sockets = files.iter().filter(is_socket);
+    sockets.any(|socket| is_listening(pid, socket.proc_fd))
+}
+
+fn is_listening(pid: u32, socket: c_int) -> bool {
+    // The libc crate lacks `struct socket_fdinfo` from macOS's sys/proc_info.h. It has 792 bytes,
+    // with the options of the socket (`psi.soi_options`) in the two from 188 on.
+    const PROC_PIDFDSOCKETINFO: c_int = 3;
+    let mut info = [0u8; 792];
+    let to = info.as_mut_ptr().cast();
+    unsafe { libc::proc_pidfdinfo(pid as c_int, socket, PROC_PIDFDSOCKETINFO, to, 792) };
+    c_int::from(u16::from_ne_bytes([info[188], info[189]])) & libc::SO_ACCEPTCONN != 0
 }
 
 /// The folder a process works in, without links. Unlike `lsof`, this does not depend on LANG.
@@ -162,8 +209,12 @@ fn variable<'a>(args_and_env: &'a [u8], name: &str) -> Option<&'a str> {
 
 /// `argc`, the executable's path, the arguments and the environment, separated by NUL bytes.
 fn read_args_and_env(pid: u32) -> Option<Vec<u8>> {
-    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as c_int];
-    let mut len = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
+    let len = unsafe { libc::sysconf(libc::_SC_ARG_MAX) } as usize;
+    sysctl([libc::CTL_KERN, libc::KERN_PROCARGS2, pid as c_int], len)
+}
+
+/// What the system tells about `mib`, which is at most `len` bytes long.
+fn sysctl<const N: usize>(mut mib: [c_int; N], mut len: usize) -> Option<Vec<u8>> {
     let mut buf = vec![0u8; len];
     let failed = unsafe {
         libc::sysctl(
