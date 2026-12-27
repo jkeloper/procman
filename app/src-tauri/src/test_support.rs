@@ -299,20 +299,25 @@ fn stand_in_server() {
             inner.env_remove("PROCMAN_STARTED_BY").process_group(0);
             inner.spawn().unwrap().wait().unwrap();
         }
-        // An editor or tmux: the user works in a terminal that has the environment of its opener.
+        // An editor, tmux or overmind: a terminal that has the environment of its opener.
         "terminal" => {
             let pty = portable_pty::native_pty_system();
             let pty = pty.openpty(portable_pty::PtySize::default()).unwrap();
-            let mut typed = portable_pty::CommandBuilder::new(inner.get_program());
-            typed.args(inner.get_args());
-            typed.cwd(std::env::current_dir().unwrap());
-            typed.env("STAND_IN_BEHIND", rest);
-            pty.slave.spawn_command(typed).unwrap().wait().unwrap();
+            let mut command = portable_pty::CommandBuilder::new(inner.get_program());
+            command.args(inner.get_args());
+            command.cwd(std::env::current_dir().unwrap());
+            command.env("STAND_IN_BEHIND", rest);
+            pty.slave.spawn_command(command).unwrap().wait().unwrap();
+        }
+        // A command the user typed: an interactive shell gives each one a group of its own.
+        "typed" => {
+            inner.process_group(0).spawn().unwrap().wait().unwrap();
         }
         _ => serve(&report),
     }
 }
 
+#[allow(clippy::zombie_processes)] // the other script's server ends together with this one
 fn serve(report: &Path) {
     // A Gradle daemon runs the servers of other scripts, too, each with that script's environment.
     if let Ok(id) = std::env::var("STAND_IN_ALSO_FOR") {

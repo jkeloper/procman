@@ -114,7 +114,7 @@ async fn stopping_a_script_leaves_its_daemon_running_while_it_serves_another_scr
 #[tokio::test]
 async fn stopping_a_script_leaves_a_server_running_that_the_user_started_in_its_editor() {
     let lab = Lab::new();
-    let extra = "STAND_IN_BEHIND='daemon terminal'";
+    let extra = "STAND_IN_BEHIND='daemon terminal typed'";
     let editor = server_command(&lab.report("by-hand"), extra);
     let web = lab.script("web", &format!("{editor}; sleep 30"));
     lab.pm.spawn(&web, lab.cwd()).await.unwrap();
@@ -126,6 +126,21 @@ async fn stopping_a_script_leaves_a_server_running_that_the_user_started_in_its_
         by_hand.stays_up().await,
         "procman did not start this server"
     );
+}
+
+/// `overmind start` and `tmux new -d 'pnpm dev'` do that.
+#[tokio::test]
+async fn stopping_a_script_ends_a_server_it_started_in_a_terminal_of_its_own() {
+    let lab = Lab::new();
+    let extra = "STAND_IN_BEHIND='daemon terminal'";
+    let tmux = server_command(&lab.report("pane"), extra);
+    let web = lab.script("web", &format!("{tmux}; sleep 30"));
+    lab.pm.spawn(&web, lab.cwd()).await.unwrap();
+    let pane = lab.server("pane").await;
+
+    lab.pm.kill("web").await.unwrap();
+
+    assert!(pane.goes_down().await, "the script started this server");
 }
 
 /// The start-up clean-up looks at declared ports only, so it may have missed this one.
@@ -223,7 +238,7 @@ async fn starting_procman_ends_what_a_killed_procman_left_behind() {
 #[tokio::test]
 async fn starting_procman_ends_a_left_behind_server_whose_parent_has_the_proof() {
     let lab = Lab::new();
-    let extra = "STAND_IN_BEHIND=runner";
+    let extra = "mkdir -p apps/web && cd apps/web && STAND_IN_BEHIND=runner";
     let (procman, server) = lab.start_other_procman_as("web", extra).await;
     unsafe { libc::kill(procman as i32, libc::SIGKILL) };
     let mut web = lab.script("web", "turbo run dev");
@@ -237,7 +252,7 @@ async fn starting_procman_ends_a_left_behind_server_whose_parent_has_the_proof()
 #[tokio::test]
 async fn starting_procman_leaves_a_server_running_that_the_user_started_in_its_editor() {
     let lab = Lab::new();
-    let extra = "STAND_IN_BEHIND='daemon terminal'";
+    let extra = "STAND_IN_BEHIND='daemon terminal typed'";
     let (procman, by_hand) = lab.start_other_procman_as("web", extra).await;
     unsafe { libc::kill(procman as i32, libc::SIGKILL) };
     let mut web = lab.script("web", "code . && pnpm dev");
@@ -417,6 +432,20 @@ async fn quitting_gives_a_daemon_that_left_the_script_the_configured_time_to_fin
     stop_all_scripts(&lab.state(config), &lab.pm).await;
 
     assert!(lab.has("cleaned-up"), "the daemon was cut off");
+}
+
+#[tokio::test]
+async fn stopping_a_script_ends_its_daemon_even_if_that_ignores_the_signal() {
+    let lab = Lab::new();
+    let extra = "trap '' TERM; STAND_IN_BEHIND=daemon";
+    let daemon = server_command(&lab.report("daemon"), extra);
+    let build = lab.script("build", &format!("({daemon}); sleep 30"));
+    lab.pm.spawn(&build, lab.cwd()).await.unwrap();
+    let daemon = lab.server("daemon").await;
+
+    lab.pm.kill("build").await.unwrap();
+
+    assert!(daemon.goes_down().await, "nobody would end it later");
 }
 
 /// Refusing the start must not cut the stop short.

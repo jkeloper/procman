@@ -14,6 +14,7 @@ use crate::state::AppState;
 use crate::types::{PortInfo, PortSpec};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -95,9 +96,15 @@ impl PortOwnershipCache {
             .into_iter()
             .filter(|pid| !pid_owner.contains_key(pid))
             .filter_map(|pid| {
-                let origin = Origin::of(pid).filter(Origin::is_this_procman)?;
-                let root = roots.iter().find(|r| r.script_id == origin.script_id)?;
-                Some((pid, root))
+                let ours = |o: &Origin| o.is_this_procman() || o.is_left_behind();
+                let script_id = Origin::of(pid).filter(ours)?.script_id;
+                let root = roots.iter().find(|r| r.script_id == script_id)?;
+                // A Gradle daemon also runs the other scripts of its project, in turn.
+                let runs_another_script = collect_owned_pids(pid, &pid_pgid, &children)
+                    .into_iter()
+                    .filter_map(Origin::of)
+                    .any(|below| below.script_id != script_id);
+                (!runs_another_script).then_some((pid, root))
             })
             .collect();
         let cwds = lsof_cwds(&unique_pids(
@@ -484,6 +491,17 @@ where
         }
     }
     out
+}
+
+/// Whether a process works in `folder` or below it.
+pub(crate) fn works_in(pid: u32, folder: &str) -> bool {
+    // `lsof` reports resolved folders.
+    let Ok(folder) = Path::new(folder).canonicalize() else {
+        return false;
+    };
+    lsof_cwds(&[pid])
+        .get(&pid)
+        .is_some_and(|cwd| Path::new(cwd).starts_with(folder))
 }
 
 /// Batch-resolve cwd for many pids in a single lsof call.

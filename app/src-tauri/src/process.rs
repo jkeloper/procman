@@ -675,10 +675,10 @@ impl ProcessManager {
     /// SIGKILL a pid that's already been reaped by the OS (UNI-2).
     ///
     /// Enhanced: before killing the group, snapshot the script's processes
-    /// that hold ports (via lsof). After group kill, any survivors (detached
-    /// daemons like Gradle) are individually SIGKILL'd so they can't leak
-    /// zombie ports. Which processes count as the script's own is decided in
-    /// one place, `PortOwnershipCache::build`.
+    /// that hold ports (via lsof). After the group, any survivors (detached
+    /// daemons like Gradle) are ended individually so they can't leak zombie
+    /// ports. Which processes count as the script's own is decided in one
+    /// place, `PortOwnershipCache::build`.
     ///
     /// WS9: works unchanged on PTY-backed entries (`register_pty`). `kill`
     /// is purely pid + flag driven; it does not care which backend spawned
@@ -817,8 +817,16 @@ impl ProcessManager {
             elapsed,
             timeout_ms,
         );
-        // Kill any port holders that survived the group kill (detached
-        // daemons, setsid'd children, etc.).
+        // Port holders that are still there have left the group (detached
+        // daemons, setsid'd children, etc.). They have not been told yet, and
+        // get what is left of the time.
+        for holder in &port_holders {
+            holder.signal(libc::SIGTERM);
+        }
+        while elapsed < timeout_ms && port_holders.iter().any(|holder| holder.is_alive()) {
+            tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
+            elapsed += KILL_POLL_INTERVAL_MS;
+        }
         for holder in port_holders {
             if holder.is_alive() {
                 log::info!("killing pid {} (survived group kill)", holder.pid);
@@ -849,8 +857,8 @@ impl ProcessManager {
         self.kill_with_timeout(&script.id, timeout_ms).await?;
         // log_clear is unnecessary here: kill() removed the DashMap entry
         // so the old LogBuffer is dropped; spawn_inner creates a fresh one.
-        // It also ended everything that belongs to the script. If a declared
-        // port is still taken, its holder is someone else's: leave it alone.
+        // It also ended what belongs to the script. If a declared port is still
+        // taken, its holder cannot be told to be the script's: leave it alone.
         if !script.ports.is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }

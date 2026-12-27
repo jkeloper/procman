@@ -13,6 +13,8 @@ use std::ffi::c_int;
 use std::sync::OnceLock;
 
 const STARTED_BY: &str = "PROCMAN_STARTED_BY";
+/// `NODEV`, the controlling terminal of a process that has none.
+const NO_TERMINAL: u32 = u32::MAX;
 
 /// One particular process. The OS reuses pids, but not together with a start time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,18 +26,8 @@ pub(crate) struct ProcessIdentity {
 impl ProcessIdentity {
     /// `None` if there is no such process, if it has exited, or if it belongs to another user.
     pub(crate) fn of(pid: u32) -> Option<Self> {
-        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-        let size = std::mem::size_of_val(&info) as c_int;
-        let read = unsafe {
-            libc::proc_pidinfo(
-                pid as c_int,
-                libc::PROC_PIDTBSDINFO,
-                0,
-                (&raw mut info).cast(),
-                size,
-            )
-        };
-        (read == size).then(|| Self {
+        let info = bsd_info(pid)?;
+        Some(Self {
             pid,
             started_us: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
         })
@@ -71,7 +63,18 @@ impl Origin {
         (STARTED_BY, format!("{pid}:{started_us}:{script_id}"))
     }
 
+    /// What started a process, if that can be proven. Task runners like Turborepo pass on only
+    /// the variables they know, so the variable of a parent counts for what runs below it.
     pub(crate) fn of(pid: u32) -> Option<Self> {
+        if is_shell_job(pid)? {
+            return None;
+        }
+        std::iter::successors(Some(pid), |pid| Some(bsd_info(*pid)?.pbi_ppid))
+            .take_while(|pid| *pid > 1)
+            .find_map(Self::from_env)
+    }
+
+    fn from_env(pid: u32) -> Option<Self> {
         let prefix = format!("{STARTED_BY}=");
         // Look at every string instead of skipping `argc` arguments: programs that shorten their
         // title (node, npm) blank out part of the arguments. The environment comes last.
@@ -101,6 +104,32 @@ impl Origin {
     pub(crate) fn is_left_behind(&self) -> bool {
         !self.procman.is_alive()
     }
+}
+
+/// Whether a process was started by hand: an interactive shell gives every command a process group
+/// of its own. Editors and tmux hand the environment they were started with on to such shells, so
+/// there it does not tell who started something. procman's own terminal does not count; it has one
+/// while it is being developed.
+fn is_shell_job(pid: u32) -> Option<bool> {
+    let info = bsd_info(pid)?;
+    let own_terminal = bsd_info(std::process::id())?.e_tdev;
+    let session = unsafe { libc::getsid(pid as c_int) } as u32;
+    Some(![NO_TERMINAL, own_terminal].contains(&info.e_tdev) && info.pbi_pgid != session)
+}
+
+fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of_val(&info) as c_int;
+    let read = unsafe {
+        libc::proc_pidinfo(
+            pid as c_int,
+            libc::PROC_PIDTBSDINFO,
+            0,
+            (&raw mut info).cast(),
+            size,
+        )
+    };
+    (read == size).then_some(info)
 }
 
 /// `argc`, the executable's path, the arguments and the environment, separated by NUL bytes.

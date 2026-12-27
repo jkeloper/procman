@@ -354,32 +354,35 @@ pub fn run() {
 /// Free the declared ports of the scripts that were running when procman last ended.
 ///
 /// Only what a procman that is gone started for that very script is ended. A server the user
-/// started, or one that another running procman manages, stays: if it is in the way, starting the
-/// script reports a port conflict, and the user decides.
+/// started, one that another running procman manages, or a shared tool that works elsewhere stays:
+/// if it is in the way, starting the script reports a port conflict, and the user decides.
 async fn free_orphaned_ports(last_running: &[String], cfg: &types::AppConfig) {
-    let scripts = cfg.projects.iter().flat_map(|p| &p.scripts);
-    for script in scripts.filter(|s| last_running.contains(&s.id)) {
-        for spec in &script.ports {
-            let ports = commands::port::scan_ports().unwrap_or_default();
-            let (left_behind, others): (Vec<_>, Vec<_>) = ports
-                .iter()
-                .filter(|p| p.port == spec.number)
-                .partition(|p| {
-                    Origin::of(p.pid)
-                        .is_some_and(|o| o.script_id == script.id && o.is_left_behind())
-                });
-            for p in others {
-                log::warn!(
-                    "orphan cleanup: leaving :{} to pid {} ({})",
-                    p.port,
-                    p.pid,
-                    p.process_name
-                );
-            }
-            if !left_behind.is_empty() {
-                commands::port::terminate(&left_behind).await;
-                log::info!("orphan cleanup: freed port {}", spec.number);
+    for project in &cfg.projects {
+        let scripts = project.scripts.iter();
+        for script in scripts.filter(|s| last_running.contains(&s.id)) {
+            for spec in &script.ports {
+                free_orphaned_port(spec.number, script, project).await;
             }
         }
+    }
+}
+
+async fn free_orphaned_port(number: u16, script: &types::Script, project: &types::Project) {
+    let ports = commands::port::scan_ports().unwrap_or_default();
+    let (left_behind, others): (Vec<_>, Vec<_>) =
+        ports.iter().filter(|p| p.port == number).partition(|p| {
+            Origin::of(p.pid).is_some_and(|o| o.script_id == script.id && o.is_left_behind())
+                && commands::port::works_in(p.pid, &project.path)
+        });
+    for p in others {
+        log::warn!(
+            "orphan cleanup: leaving :{number} to pid {} ({})",
+            p.pid,
+            p.process_name
+        );
+    }
+    if !left_behind.is_empty() {
+        commands::port::terminate(&left_behind).await;
+        log::info!("orphan cleanup: freed port {number}");
     }
 }
