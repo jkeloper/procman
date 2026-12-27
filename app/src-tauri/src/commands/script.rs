@@ -282,13 +282,9 @@ pub async fn delete_script(
     state: tauri::State<'_, Arc<AppState>>,
     pm: tauri::State<'_, ProcessManager>,
 ) -> Result<(), String> {
-    // Kill any running process for this script first (B4 orphan cleanup).
-    let _ = pm.kill(&id).await;
-    // WS5: the script is being deleted — drop it from the session-restore set
-    // so a removed script is never proposed for restore next launch.
-    pm.runtime_store().mark_running(&id, false).await;
     // Idempotent delete: if the script (or its parent project) is
-    // already gone, treat as success.
+    // already gone, treat as success. Saved first, because procman may
+    // quit before the script is stopped.
     state
         .mutate(|cfg| {
             if let Some(proj) = cfg.projects.iter_mut().find(|p| p.id == project_id) {
@@ -302,6 +298,11 @@ pub async fn delete_script(
         })
         .await
         .map_err(|e| e.to_string())?;
+    // WS5: the script is deleted — drop it from the session-restore set
+    // so a removed script is never proposed for restore next launch.
+    pm.runtime_store().mark_running(&id, false).await;
+    // Kill any running process for this script (B4 orphan cleanup).
+    let _ = pm.kill(&id).await;
     Ok(())
 }
 
