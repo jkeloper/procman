@@ -11,7 +11,8 @@
 
 use crate::process::ProcessManager;
 use crate::state::AppState;
-use crate::types::{PortSpec, ScheduleSpec, Script};
+use crate::types::{AutoRestartPolicy, PortSpec, ScheduleSpec, Script};
+use serde::{Deserialize, Deserializer};
 use std::collections::HashSet;
 use std::sync::Arc;
 use uuid::Uuid;
@@ -163,26 +164,47 @@ pub async fn create_script(
     Ok(to_return)
 }
 
+/// What the script editor changes. A field that is missing stays as it is; `null` clears the
+/// ones that can be empty.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct ScriptPatch {
+    pub name: Option<String>,
+    pub command: Option<String>,
+    pub ports: Option<Vec<PortSpec>>,
+    pub auto_restart: Option<bool>,
+    #[serde(deserialize_with = "null_clears")]
+    pub auto_restart_policy: Option<Option<AutoRestartPolicy>>,
+    #[serde(deserialize_with = "null_clears")]
+    pub env_file: Option<Option<String>>,
+    pub depends_on: Option<Vec<String>>,
+    #[serde(deserialize_with = "null_clears")]
+    pub schedule: Option<Option<ScheduleSpec>>,
+}
+
+/// serde reads `null` as the outer `None`, which is what a missing field gives.
+fn null_clears<'de, T, D>(value: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: Deserializer<'de>,
+{
+    Option::deserialize(value).map(Some)
+}
+
 #[tauri::command]
 pub async fn update_script(
     project_id: String,
     id: String,
-    name: Option<String>,
-    command: Option<String>,
-    ports: Option<Vec<PortSpec>>, // S1: None = don't change, Some(vec) = replace (empty clears)
-    auto_restart: Option<bool>,
-    env_file: Option<Option<String>>, // Some(None) = clear, None = don't change
-    depends_on: Option<Vec<String>>,  // S4: None = don't change, Some(vec) = replace
-    schedule: Option<Option<ScheduleSpec>>, // Some(None) = clear, None = don't change
+    patch: ScriptPatch,
     state: tauri::State<'_, Arc<AppState>>,
     pm: tauri::State<'_, ProcessManager>,
 ) -> Result<Script, String> {
-    // Validate ports up front so we can bail without mutating state.
-    let validated_ports = match ports {
+    // Validate up front so we can bail without mutating state.
+    let validated_ports = match patch.ports {
         Some(v) => Some(validate_ports(&v)?),
         None => None,
     };
-    let validated_schedule = match schedule {
+    let validated_schedule = match patch.schedule {
         Some(value) => Some(normalize_schedule(value)?),
         None => None,
     };
@@ -191,26 +213,29 @@ pub async fn update_script(
         .mutate(|cfg| {
             let proj = cfg.projects.iter_mut().find(|p| p.id == project_id)?;
             let script = proj.scripts.iter_mut().find(|s| s.id == id)?;
-            if let Some(n) = name {
+            if let Some(n) = patch.name {
                 script.name = n.trim().to_string();
             }
-            if let Some(c) = command {
+            if let Some(c) = patch.command {
                 script.command = c.trim().to_string();
             }
             if let Some(pts) = validated_ports {
                 // Replace declared ports — ports[] is authoritative.
                 script.ports = pts;
             }
-            if let Some(a) = auto_restart {
+            if let Some(a) = patch.auto_restart {
                 script.auto_restart = a;
             }
-            if let Some(ef) = env_file {
+            if let Some(policy) = patch.auto_restart_policy {
+                script.auto_restart_policy = policy;
+            }
+            if let Some(ef) = patch.env_file {
                 script.env_file = ef.filter(|s| !s.trim().is_empty());
             }
             if let Some(schedule) = validated_schedule {
                 script.schedule = schedule;
             }
-            if let Some(deps) = depends_on {
+            if let Some(deps) = patch.depends_on {
                 script.depends_on = deps;
             }
             Some(script.clone())
@@ -280,10 +305,8 @@ pub async fn delete_script(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::Lab;
-    use crate::types::AutoRestartPolicy;
+    use crate::test_support::{save_in_editor, Lab};
     use serde_json::{json, Value};
-    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
 
     /// A script with every optional field set.
     fn script(lab: &Lab) -> Script {
@@ -299,33 +322,11 @@ mod tests {
         }
     }
 
-    /// Send `changes` the way the window does, and return the script as it is saved then.
+    /// The script above after `changes` were saved.
     fn save(changes: Value) -> Script {
         let lab = Lab::new();
         let state = Arc::new(lab.state(lab.config(vec![script(&lab)])));
-        let app = mock_builder()
-            .enable_macos_default_menu(false)
-            .manage(Arc::clone(&state))
-            .manage(lab.pm.clone())
-            .invoke_handler(tauri::generate_handler![update_script])
-            .build(mock_context(noop_assets()))
-            .unwrap();
-        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
-            .build()
-            .unwrap();
-        let mut body = json!({ "projectId": "lab", "id": "nightly" });
-        let changes = changes.as_object().unwrap().clone();
-        body.as_object_mut().unwrap().extend(changes);
-        let request = tauri::webview::InvokeRequest {
-            cmd: "update_script".into(),
-            callback: tauri::ipc::CallbackFn(0),
-            error: tauri::ipc::CallbackFn(1),
-            url: "tauri://localhost".parse().unwrap(),
-            body: tauri::ipc::InvokeBody::Json(body),
-            headers: Default::default(),
-            invoke_key: INVOKE_KEY.to_string(),
-        };
-        get_ipc_response(&window, request).expect("the command must succeed");
+        save_in_editor(&lab, &state, "nightly", changes);
         let saved = state.config.blocking_lock().projects[0].scripts[0].clone();
         saved
     }

@@ -13,8 +13,9 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
 
 /// How long a stand-in runs before it ends itself, so a failing test leaves nothing behind for
 /// longer than that.
@@ -212,6 +213,39 @@ pub(crate) async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     true
+}
+
+/// Save `changes` to a script the way `updateScript` in tauri.ts does, through Tauri's own IPC.
+pub(crate) fn save_in_editor(
+    lab: &Lab,
+    state: &Arc<AppState>,
+    script_id: &str,
+    changes: serde_json::Value,
+) {
+    let app = mock_builder()
+        .enable_macos_default_menu(false)
+        .manage(Arc::clone(state))
+        .manage(lab.pm.clone())
+        .invoke_handler(tauri::generate_handler![
+            crate::commands::script::update_script
+        ])
+        .build(mock_context(noop_assets()))
+        .unwrap();
+    let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+        .build()
+        .unwrap();
+    let request = tauri::webview::InvokeRequest {
+        cmd: "update_script".into(),
+        callback: tauri::ipc::CallbackFn(0),
+        error: tauri::ipc::CallbackFn(1),
+        url: "tauri://localhost".parse().unwrap(),
+        body: tauri::ipc::InvokeBody::Json(serde_json::json!({
+            "projectId": "lab", "id": script_id, "patch": changes,
+        })),
+        headers: Default::default(),
+        invoke_key: INVOKE_KEY.to_string(),
+    };
+    get_ipc_response(&window, request).expect("the command must succeed");
 }
 
 /// The shell command that runs a stand-in server. `extra` goes in front, e.g. more variables.

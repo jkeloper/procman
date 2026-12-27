@@ -31,7 +31,7 @@ vi.mock('@/api/tauri', async () => {
 
 import { ScriptEditor, inferPortFromCommand } from '../ScriptEditor';
 import { ConfirmProvider } from '@/components/ConfirmDialog';
-import type { Script } from '@/api/tauri';
+import { api, type Script } from '@/api/tauri';
 
 function mkScript(overrides: Partial<Script>): Script {
   return {
@@ -117,6 +117,31 @@ describe('ScriptEditor progressive disclosure', () => {
 
     const toggle = screen.getByRole('button', { name: /Advanced/ });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  });
+});
+
+describe('ScriptEditor saving', () => {
+  it('sends null for everything that was switched off or emptied', async () => {
+    await renderEditor(
+      mkScript({
+        env_file: '.env.local',
+        schedule: { enabled: true, cron: '0 2 * * *' },
+        auto_restart_policy: { enabled: true, max_retries: 5, backoff_ms: 1000, jitter_ms: 500 },
+      }),
+    );
+
+    fireEvent.change(screen.getByDisplayValue('.env.local'), { target: { value: '' } });
+    fireEvent.click(screen.getByLabelText('Schedule'));
+    fireEvent.click(screen.getByLabelText(/Advanced auto-restart policy/));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
+    });
+
+    expect(api.updateScript).toHaveBeenCalledWith(
+      'p1',
+      's1',
+      expect.objectContaining({ envFile: null, schedule: null, autoRestartPolicy: null }),
+    );
   });
 });
 

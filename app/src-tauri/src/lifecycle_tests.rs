@@ -5,8 +5,10 @@ use crate::events::UiEvents;
 use crate::free_orphaned_ports;
 use crate::quit::stop_all_scripts;
 use crate::state::AppState;
-use crate::test_support::{port, server_command, wait_until, Lab};
+use crate::test_support::{port, save_in_editor, server_command, wait_until, Lab};
 use crate::types::{AutoRestartPolicy, LogStream, Script};
+use serde_json::json;
+use std::sync::Arc;
 use std::time::Duration;
 
 async fn start_in_terminal(lab: &Lab, state: &AppState, id: &str) -> Result<(), String> {
@@ -371,8 +373,10 @@ async fn a_run_in_a_terminal_replaces_the_one_that_is_running() {
 async fn turning_auto_restart_off_cancels_the_restart_that_is_waiting() {
     let lab = Lab::new();
     wait_for_restart(&lab).await;
+    let state = Arc::new(lab.state(lab.config(vec![crashes(&lab, 99)])));
 
-    lab.pm.set_auto_restart("api", false);
+    let off = json!({ "autoRestart": false, "autoRestartPolicy": null });
+    save_in_editor(&lab, &state, "api", off);
 
     past_the_backoff().await;
     assert_eq!(starts(&lab), 1);

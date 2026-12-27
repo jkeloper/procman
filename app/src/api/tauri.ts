@@ -128,7 +128,7 @@ export const api = {
       dependsOn?: string[];
       schedule?: ScheduleSpec | null;
     },
-  ) => call('update_script', { projectId, id, ...patch }, ScriptSchema),
+  ) => call('update_script', { projectId, id, patch }, ScriptSchema),
   deleteScript: (projectId: string, id: string) =>
     call('delete_script', { projectId, id }, z.void()),
   reorderScripts: (projectId: string, ids: string[]) =>

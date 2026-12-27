@@ -67,6 +67,16 @@ describe('api wrapper (mocked invoke)', () => {
     expect(out.ports).toEqual([]);
   });
 
+  it('updateScript sends null for what was cleared and nothing for what was not touched', async () => {
+    invokeMock.mockResolvedValueOnce({ id: 's1', name: 'dev', command: 'pnpm dev' });
+    await api.updateScript('p1', 's1', { envFile: null, schedule: null });
+    expect(invokeMock).toHaveBeenCalledWith('update_script', {
+      projectId: 'p1',
+      id: 's1',
+      patch: { envFile: null, schedule: null },
+    });
+  });
+
   it('spawnProcess returns the raw number without schema validation', async () => {
     invokeMock.mockResolvedValueOnce(42);
     const pid = await api.spawnProcess('p1', 's1');
