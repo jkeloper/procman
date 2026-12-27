@@ -1001,30 +1001,26 @@ impl ProcessManager {
         exit_code: Option<i32>,
         success: bool,
     ) {
-        let (pid, killed_flag, exited_flag) = {
-            let Some(m) = self.procs.get(script_id) else {
-                // Slot already gone (e.g. kill_with_timeout removed it, or a
-                // newer spawn replaced it). Nothing to dispose.
-                return;
-            };
+        let (pid, user_killed) = match self.procs.get(script_id) {
             // Generation guard up front: if a newer spawn re-took the slot,
             // this exit belongs to an older incarnation — do not touch the
             // live entry's flags or status.
-            if m.generation != generation {
-                return;
+            Some(m) if m.generation != generation => return,
+            Some(m) => {
+                // Set BEFORE the disposition so a concurrent kill_with_timeout
+                // poll (which checks `exited`) observes the exit and skips
+                // SIGKILL on a pid the OS may already have reaped.
+                m.exited.store(true, Ordering::SeqCst);
+                // Capture pid under the same generation-guarded read so the
+                // pid_index removal below targets exactly this incarnation.
+                (Some(m.pid), m.killed_by_user.load(Ordering::SeqCst))
             }
-            // Capture pid under the same generation-guarded read so the
-            // pid_index removal below targets exactly this incarnation.
-            (m.pid, Arc::clone(&m.killed_by_user), Arc::clone(&m.exited))
+            // A kill_with_timeout that saw `exited` first has removed the slot.
+            // Only the page has not heard of it yet.
+            None => (None, true),
         };
-
-        let user_killed = killed_flag.load(Ordering::SeqCst);
         // Same classification as the piped watcher (see `classify_exit`).
         let status = classify_exit(success, user_killed);
-        // Set BEFORE the disposition so a concurrent kill_with_timeout poll
-        // (which checks `exited`) observes the exit and skips SIGKILL on a
-        // pid the OS may already have reaped.
-        exited_flag.store(true, Ordering::SeqCst);
 
         emit_status(
             &self.app,
@@ -1062,7 +1058,7 @@ impl ProcessManager {
                     .remove_if(script_id, |_, m| m.generation == generation);
             }
         }
-        {
+        if let Some(pid) = pid {
             self.pid_index.remove(&pid);
         }
 
