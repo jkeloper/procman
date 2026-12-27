@@ -345,12 +345,7 @@ impl ProcessManager {
         // Locks the id: a stop that comes while the run starts has either
         // cancelled the restart already, or finds the run after this.
         let slot = self.procs.entry(id.to_string());
-        let accepted = match &slot {
-            Entry::Occupied(other) if other.get().status == RuntimeStatus::Running => {
-                Err(format!("script already running: {id}"))
-            }
-            _ => self.check_start(id, restart_of),
-        };
+        let accepted = self.check_start(id, restart_of);
         if accepted.is_err() {
             unsafe {
                 libc::killpg(run.pid as i32, libc::SIGKILL);
