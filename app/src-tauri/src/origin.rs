@@ -6,9 +6,9 @@
 // listening on the same port proves nothing: the user's own servers do both.
 //
 // The environment cannot be read for Apple's own binaries, for other users' processes, and for
-// programs that overwrite it to change their title (nginx, PostgreSQL, Redis). They have no proof
-// of their own; if there is none further up either, they are left alone. If they hold a script's
-// port, that shows up as a port conflict.
+// programs that overwrite it to change their title (nginx, PostgreSQL, Redis, Puma). They have no
+// proof of their own; if there is none further up either, they are left alone. If they hold a
+// script's port, that shows up as a port conflict.
 
 use std::ffi::{c_int, OsString};
 use std::os::unix::ffi::OsStringExt;
