@@ -165,10 +165,13 @@ mod tests {
 
         /// Another program writes a config with one project.
         fn write(&self, project: &str) {
+            self.write_to(&self.state.config_path, project);
+        }
+
+        fn write_to(&self, path: &Path, project: &str) {
             let mut config = self.lab.config(vec![]);
             config.projects[0].name = project.into();
-            let yaml = serde_yaml::to_string(&config).unwrap();
-            fs::write(&self.state.config_path, yaml).unwrap();
+            fs::write(path, serde_yaml::to_string(&config).unwrap()).unwrap();
         }
 
         fn remove(&self) {
@@ -233,6 +236,23 @@ mod tests {
         let once = touched();
         tokio::time::sleep(LONGER_THAN_THE_DEBOUNCE).await;
         assert_eq!(touched(), once);
+    }
+
+    /// A backup of the folder is moved into its place. macOS reports nothing about the file then.
+    #[tokio::test]
+    async fn a_file_that_comes_back_with_its_folder_is_read() {
+        let watched = Watched::new();
+        let folder = watched.lab.dir.path();
+        let backup = tempfile::tempdir().unwrap().keep();
+        watched.write_to(&backup.join("config.yaml"), "blog");
+
+        fs::rename(folder, backup.join("before")).unwrap();
+        tokio::time::sleep(LONGER_THAN_THE_DEBOUNCE).await;
+        fs::rename(&backup, folder).unwrap();
+
+        wait_until(|| watched.reported() == [["blog"]]).await;
+        watched.change_the_theme().await;
+        assert_eq!(watched.on_disk(), ["blog"]);
     }
 
     #[tokio::test]
