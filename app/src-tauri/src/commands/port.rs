@@ -34,7 +34,7 @@ fn cache_cell() -> &'static StdMutex<Option<(Instant, Vec<PortInfo>)>> {
 }
 
 // WS3: cache the per-runtime ownership snapshot (the `ps` process-tree scan
-// plus the two cwd lsof calls) so a burst of read-path status/list queries
+// plus a cwd lsof call) so a burst of read-path status/list queries
 // (Dashboard polls N scripts every 3-5s) builds it at most once per TTL
 // instead of once per script. Same 500ms window as the listening-ports
 // cache: a freshly-bound port still surfaces within one poll cycle, but the

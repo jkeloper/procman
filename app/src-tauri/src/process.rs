@@ -1654,8 +1654,10 @@ mod tests {
         assert!(out.contains("VIRTUAL_ENV="));
     }
 
-    // --- v3 auto-restart policy (후속 4 race-harness bits that don't need
-    //     a live AppHandle). ---
+    // What the functions below decide. What starting and stopping does to real
+    // processes is tested in `lifecycle_tests`.
+
+    // --- v3 auto-restart policy. ---
 
     #[test]
     fn policy_max_retries_zero_is_unlimited() {
@@ -1839,9 +1841,8 @@ mod tests {
 
     // --- 고도화 6: graceful shutdown order (unit-level).
     //
-    // We can't spawn real PM processes in-unit, but we can exercise
-    // the ordering helper that the `stop_script_graceful` Tauri command
-    // passes in. The helper resolves dependents from an AppConfig.
+    // The order that the `stop_script_graceful` Tauri command passes in, with
+    // the dependents resolved from an AppConfig.
     #[test]
     fn graceful_order_dependents_precede_target() {
         // A depends_on B. Stopping B must yield an ordering [A, B].
@@ -1859,11 +1860,9 @@ mod tests {
 
     // --- WS2: Crashed-state LogBuffer preservation. ---
     //
-    // The full spawn→crash→retain flow needs a live AppHandle + real child
-    // process to exercise (deferred to integration). Here we cover the pure
-    // disposition policy that drives whether the watcher keeps the entry, and
-    // verify at the LogBuffer level that a RETAINED entry's buffer is still
-    // readable (the whole point: post-mortem logs survive a terminal crash).
+    // The disposition policy that drives whether the watcher keeps the entry,
+    // and that a RETAINED entry's buffer is still readable (the whole point:
+    // post-mortem logs survive a terminal crash).
 
     #[test]
     fn disposition_terminal_crash_retains() {
@@ -1944,22 +1943,11 @@ mod tests {
         drop(buf);
     }
 
-    // --- kill() descendant-snapshot gating. ---
-    //
-    // The pre-SIGTERM `lsof` descendant snapshot is gated purely on liveness
-    // (`!exited_flag`), NOT on declared ports: a port-free script can still
-    // spawn a detached daemon that binds a port, so the snapshot must run for
-    // every live script. The `!exited_flag` guard prevents walking a
-    // retained-Crashed entry's reused pid. This is timing/process behavior
-    // exercised by manual QA, not a unit-testable pure predicate.
-
     // --- WS9: PTY as a ProcessManager-owned lifecycle. ---
     //
-    // The full register_pty → notify_pty_exit flow needs a live AppHandle +
-    // real portable-pty child to exercise (deferred to manual QA — see the
-    // worker report's follow-ups). Here we cover the pure decision helpers
-    // that drive PTY disposition, exactly mirroring the existing piped tests,
-    // plus the `ProcessKind` wire shape the FE/remote API keys on.
+    // The decision helpers that drive PTY disposition, exactly mirroring the
+    // piped tests above, plus the `ProcessKind` wire shape the FE/remote API
+    // keys on.
 
     #[test]
     fn process_kind_serializes_lowercase() {

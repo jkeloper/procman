@@ -33,8 +33,16 @@ fi
 echo "▶ Watching $APP_DIR/src and $APP_DIR/src-tauri/src for changes..."
 echo "  (Ctrl+C to stop. First build runs now.)"
 
+rebuild() {
+  if "$SCRIPT_DIR/install.sh" $MODE_FLAG --no-run; then
+    echo "✓ $(date +%H:%M:%S) procman updated"
+  else
+    echo "✗ not installed — keeping the previous version"
+  fi
+}
+
 # Run once immediately.
-"$SCRIPT_DIR/install.sh" $MODE_FLAG --no-run
+rebuild
 
 # Debounce: fswatch -l 2 emits batched events every 2s.
 fswatch -o -l 2 \
@@ -45,9 +53,5 @@ fswatch -o -l 2 \
   | while read -r _; do
   echo ""
   echo "▶ Change detected, rebuilding..."
-  if "$SCRIPT_DIR/install.sh" $MODE_FLAG --no-run; then
-    echo "✓ $(date +%H:%M:%S) procman updated"
-  else
-    echo "✗ not installed — keeping the previous version"
-  fi
+  rebuild
 done
