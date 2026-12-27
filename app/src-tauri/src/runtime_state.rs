@@ -130,6 +130,12 @@ impl RuntimeStore {
         self.flush_now().await
     }
 
+    /// Keeps the others waiting until it is dropped, as a slow disk does.
+    #[cfg(test)]
+    pub(crate) async fn being_saved(&self) -> tokio::sync::MutexGuard<'_, RuntimeState> {
+        self.state.lock().await
+    }
+
     fn schedule_flush(self: &Arc<Self>) {
         if self.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return; // Already scheduled.

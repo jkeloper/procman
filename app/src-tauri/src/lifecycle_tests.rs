@@ -583,6 +583,27 @@ async fn a_script_that_is_told_to_stop_is_not_offered_at_the_next_launch() {
     assert_eq!(group.offered, [""; 0]);
 }
 
+/// The start puts the script into that list after the stop has taken it out.
+#[tokio::test]
+async fn a_script_that_is_stopped_while_it_starts_is_not_offered_at_the_next_launch() {
+    let lab = Lab::new();
+    let list = lab.pm.runtime_store();
+    let saving = list.being_saved().await;
+
+    let (pm, again) = (lab.pm.clone(), lab.pm.clone());
+    let stop = tokio::spawn(async move { pm.stop_for_good("api", 1000).await });
+    tokio::task::yield_now().await;
+    let (script, cwd) = (lab.script("api", "sleep 30"), lab.cwd());
+    let start = tokio::spawn(async move { again.spawn(&script, cwd).await });
+    assert!(wait_until(|| lab.pm.is_live("api")).await);
+    drop(saving);
+
+    start.await.unwrap().unwrap();
+    stop.await.unwrap().unwrap();
+    assert!(!lab.pm.is_live("api"));
+    assert_eq!(list.snapshot().await.last_running, [""; 0]);
+}
+
 /// Its scripts are stopped, too, and procman may quit before that is over.
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_deleted_is_gone_at_the_next_launch() {
