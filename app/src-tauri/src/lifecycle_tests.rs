@@ -12,7 +12,6 @@ use crate::test_support::{call_from_page, port, save_in_editor, server_command, 
 use crate::types::{AutoRestartPolicy, Group, GroupMember, LogStream, Script};
 use serde_json::json;
 use std::cell::Cell;
-use std::convert::identity;
 use std::future::Future;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -472,7 +471,7 @@ async fn stopping_a_script_ends_its_daemon_even_if_that_ignores_the_signal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn quitting_does_not_cut_short_a_stop_that_is_under_way() {
     let lab = Lab::new();
-    let script = start_with_a_daemon_that_cleans_up(&lab, identity).await;
+    let script = start_with_a_daemon_that_cleans_up(&lab, str::to_string).await;
     let mut config = lab.config(vec![script]);
     config.settings.shutdown_timeout_ms = 5000;
     let state = lab.state(config);
@@ -486,25 +485,26 @@ async fn quitting_does_not_cut_short_a_stop_that_is_under_way() {
     assert_eq!(cleaned_up(&lab), [true, true], "told twice");
 }
 
-/// A stop from another device breaks off when its connection does.
+/// Such as a phone that has lost its connection. A later stop cannot make up for it: once the
+/// shell has ended, nothing leads to the daemon any more.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_stop_after_one_that_broke_off_tells_what_was_not_told_yet() {
+async fn a_stop_is_carried_out_even_if_whoever_asked_for_it_is_gone() {
     let lab = Lab::new();
-    start_with_a_daemon_that_cleans_up(&lab, identity).await;
-    let stop = || lab.pm.kill_with_timeout("db", 5000);
+    start_with_a_daemon_that_cleans_up(&lab, behind_a_shell).await;
 
-    let before_the_daemon_was_told = wait_until(|| lab.has("db.stopping"));
-    tokio::select! { _ = stop() => {}, _ = before_the_daemon_was_told => {} }
-    stop().await.unwrap();
+    let before_the_daemon_is_told = wait_until(|| lab.has("db.stopping"));
+    tokio::select! {
+        _ = lab.pm.kill_with_timeout("db", 5000) => {}
+        _ = before_the_daemon_is_told => {}
+    }
 
-    assert_eq!(cleaned_up(&lab), [true, true], "told twice, or not at all");
+    assert!(wait_until(|| cleaned_up(&lab) == [true, true]).await);
 }
 
-/// Without that shell, nothing leads to the daemon any more.
+/// The same goes for the stop that quitting makes.
 #[tokio::test(flavor = "multi_thread")]
 async fn quitting_waits_for_a_stop_that_has_yet_to_tell_a_daemon() {
     let lab = Lab::new();
-    let behind_a_shell = |program| format!("({program}) & wait");
     let script = start_with_a_daemon_that_cleans_up(&lab, behind_a_shell).await;
     let mut config = lab.config(vec![script]);
     config.settings.shutdown_timeout_ms = 5000;
@@ -524,29 +524,55 @@ async fn quitting_waits_for_a_stop_that_has_yet_to_tell_a_daemon() {
     stop.await.unwrap().unwrap();
 }
 
-/// The daemon holds the port until then.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_start_waits_for_the_daemon_that_the_last_stop_still_has_to_end() {
+/// What the page gets for `command` while a stop of the script still has to end its daemon.
+async fn ask_during_a_stop(command: &'static str, declares_the_port: bool) -> serde_json::Value {
     let lab = Lab::new();
-    start_with_a_daemon_that_cleans_up(&lab, identity).await;
+    let mut script = start_with_a_daemon_that_cleans_up(&lab, str::to_string).await;
+    script.command = "sleep 30".into();
+    if declares_the_port {
+        script.ports.push(port(lab.server("db").await.port));
+    }
+    let state = Arc::new(lab.state(lab.config(vec![script])));
 
     let pm = lab.pm.clone();
     let stop = tokio::spawn(async move { pm.kill_with_timeout("db", 5000).await });
     assert!(wait_until(|| !lab.pm.is_live("db")).await);
-    let again = lab.script("db", "sleep 30");
-    lab.pm.spawn(&again, lab.cwd()).await.unwrap();
+    // The page also looks at the ports, and what it sees is kept for a moment.
+    let look = tokio::spawn(async {
+        loop {
+            let _ = list_ports().await;
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+    let db = json!({ "projectId": "lab", "scriptId": "db" });
+    let answer = call_from_page(&lab, &state, command, db);
 
-    assert_eq!(cleaned_up(&lab), [true, true], "started too soon");
+    look.abort();
+    assert_eq!(cleaned_up(&lab), [true, true], "{command} did not wait");
     stop.await.unwrap().unwrap();
+    answer
+}
+
+/// The daemon holds the port until then. That is no conflict with somebody else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_waits_for_the_daemon_that_the_last_stop_still_has_to_end() {
+    let (started, started_with_port, conflicts) = tokio::join!(
+        tokio::spawn(ask_during_a_stop("spawn_process", false)),
+        tokio::spawn(ask_during_a_stop("spawn_process", true)),
+        tokio::spawn(ask_during_a_stop("check_port_conflicts", true)),
+    );
+    assert!(started.unwrap().is_number());
+    assert!(started_with_port.unwrap().is_number());
+    assert_eq!(conflicts.unwrap(), json!([]));
 }
 
 /// The script and its daemon each need a moment to finish once they are told to stop. `shape`
 /// says how the script starts its program.
-async fn start_with_a_daemon_that_cleans_up(lab: &Lab, shape: fn(String) -> String) -> Script {
+async fn start_with_a_daemon_that_cleans_up(lab: &Lab, shape: fn(&str) -> String) -> Script {
     let extra = "STAND_IN_BEHIND=daemon STAND_IN_CLEANS_UP=1";
     let daemon = server_command(&lab.report("db"), extra);
     let program = runs_until_stopped("db", "sleep 0.5 && touch program-cleaned-up");
-    let script = lab.script("db", &format!("{daemon}; {}", shape(program)));
+    let script = lab.script("db", &format!("{daemon}; {}", shape(&program)));
     lab.pm.spawn(&script, lab.cwd()).await.unwrap();
     lab.server("db").await;
     assert!(wait_until(|| lab.has("db.ready")).await);

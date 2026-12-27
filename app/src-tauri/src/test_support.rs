@@ -240,13 +240,13 @@ pub(crate) fn save_in_editor(
     call_from_page(lab, state, "update_script", args);
 }
 
-/// Call a command the way the page does, through Tauri's own IPC.
+/// Call a command the way the page does, through Tauri's own IPC. Returns what the page gets.
 pub(crate) fn call_from_page(
     lab: &Lab,
     state: &Arc<AppState>,
     command: &str,
     args: serde_json::Value,
-) {
+) -> serde_json::Value {
     let app = mock_builder()
         .enable_macos_default_menu(false)
         .manage(Arc::clone(state))
@@ -258,6 +258,8 @@ pub(crate) fn call_from_page(
             crate::commands::update_script,
             crate::commands::delete_script,
             crate::commands::delete_project,
+            crate::commands::check_port_conflicts,
+            crate::commands::spawn_process,
             crate::commands::kill_process,
             crate::commands::stop_script_graceful,
             crate::commands::dismiss_process,
@@ -277,7 +279,8 @@ pub(crate) fn call_from_page(
         headers: Default::default(),
         invoke_key: INVOKE_KEY.to_string(),
     };
-    get_ipc_response(&window, request).expect("the command must succeed");
+    let answer = get_ipc_response(&window, request).expect("the command must succeed");
+    answer.deserialize().unwrap()
 }
 
 /// The shell command that runs a stand-in server. `extra` goes in front, e.g. more variables.
