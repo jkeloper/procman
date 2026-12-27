@@ -123,10 +123,16 @@ impl Lab {
         self.server(id).await
     }
 
-    /// A server the user started in a terminal: procman knows nothing about it.
+    /// A server the user started: procman knows nothing about it.
     pub(crate) async fn start_by_hand(&self, name: &str, cwd: &Path) -> Server {
-        let child = stand_in("stand_in_server")
-            .env("STAND_IN_REPORT", self.report(name))
+        self.start_by_hand_as(name, cwd, "").await
+    }
+
+    pub(crate) async fn start_by_hand_as(&self, name: &str, cwd: &Path, extra: &str) -> Server {
+        let child = Command::new("/bin/sh")
+            .args(["-c", &server_command(&self.report(name), extra)])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .current_dir(cwd)
             .spawn()
             .unwrap();
@@ -136,8 +142,13 @@ impl Lab {
 
     /// Another procman process, running a script `id` in this folder.
     pub(crate) async fn start_other_procman(&self, id: &str) -> (u32, Server) {
+        self.start_other_procman_as(id, "").await
+    }
+
+    pub(crate) async fn start_other_procman_as(&self, id: &str, extra: &str) -> (u32, Server) {
         let procman = stand_in("stand_in_procman")
             .env("STAND_IN_PROCMAN", id)
+            .env("STAND_IN_EXTRA", extra)
             .current_dir(self.dir.path())
             .spawn()
             .unwrap();
@@ -268,31 +279,84 @@ fn stand_in(name: &str) -> Command {
 }
 
 /// Does nothing in a normal test run. With `STAND_IN_REPORT` set, it is a server: it listens on a
-/// free port and writes "pid port" to that file.
+/// free port and writes "pid port" to that file. `STAND_IN_BEHIND` names what stands between the
+/// script and the server, from the outside in.
 #[test]
 #[allow(clippy::zombie_processes)] // the detached copy is meant to outlive this process
 fn stand_in_server() {
     let Some(report) = std::env::var_os("STAND_IN_REPORT").map(PathBuf::from) else {
         return;
     };
-    if std::env::var_os("STAND_IN_DETACH").is_some() {
+    let behind = std::env::var("STAND_IN_BEHIND").unwrap_or_default();
+    let (layer, rest) = behind.split_once(' ').unwrap_or((&behind, ""));
+    let mut inner = stand_in("stand_in_server");
+    inner.env("STAND_IN_BEHIND", rest);
+    match layer {
         // What a Gradle daemon does: a session of its own, adopted by launchd.
-        let mut daemon = stand_in("stand_in_server");
-        daemon.env_remove("STAND_IN_DETACH");
-        unsafe {
-            daemon.pre_exec(|| match libc::setsid() {
-                -1 => Err(std::io::Error::last_os_error()),
-                _ => Ok(()),
-            });
+        "daemon" => {
+            unsafe {
+                inner.pre_exec(|| match libc::setsid() {
+                    -1 => Err(std::io::Error::last_os_error()),
+                    _ => Ok(()),
+                });
+            }
+            inner.spawn().unwrap();
         }
-        daemon.spawn().unwrap();
-        return;
+        // A task runner that passes on only the variables it knows.
+        "runner" => {
+            inner.env_remove("PROCMAN_STARTED_BY").process_group(0);
+            inner.spawn().unwrap().wait().unwrap();
+        }
+        // An editor or tmux: the user works in a terminal that has the environment of its opener.
+        "terminal" => {
+            let pty = portable_pty::native_pty_system();
+            let pty = pty.openpty(portable_pty::PtySize::default()).unwrap();
+            let mut typed = portable_pty::CommandBuilder::new(inner.get_program());
+            typed.args(inner.get_args());
+            typed.cwd(std::env::current_dir().unwrap());
+            typed.env("STAND_IN_BEHIND", rest);
+            pty.slave.spawn_command(typed).unwrap().wait().unwrap();
+        }
+        _ => serve(&report),
+    }
+}
+
+fn serve(report: &Path) {
+    // A Gradle daemon runs the servers of other scripts, too, each with that script's environment.
+    if let Ok(id) = std::env::var("STAND_IN_ALSO_FOR") {
+        let note = std::env::var("PROCMAN_STARTED_BY").unwrap();
+        let (procman, _) = note.rsplit_once(':').unwrap();
+        stand_in("stand_in_server")
+            .env_remove("STAND_IN_ALSO_FOR")
+            .env(
+                "STAND_IN_REPORT",
+                report.with_file_name(format!("{id}.report")),
+            )
+            .env("PROCMAN_STARTED_BY", format!("{procman}:{id}"))
+            .spawn()
+            .unwrap();
+    }
+    if std::env::var_os("STAND_IN_CLEANS_UP").is_some() {
+        let cleaned_up = report.with_file_name("cleaned-up");
+        std::thread::spawn(|| {
+            tokio::runtime::Runtime::new()
+                .unwrap()
+                .block_on(async move {
+                    let kind = tokio::signal::unix::SignalKind::terminate();
+                    tokio::signal::unix::signal(kind).unwrap().recv().await;
+                    tokio::time::sleep(Duration::from_millis(1800)).await;
+                    std::fs::write(cleaned_up, "").unwrap();
+                    std::process::exit(0);
+                });
+        });
+        // Until the handler is in place, the signal would just end this process.
+        std::thread::sleep(Duration::from_millis(100));
     }
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let partial = report.with_extension("partial");
     std::fs::write(&partial, format!("{} {port}", std::process::id())).unwrap();
-    std::fs::rename(&partial, &report).unwrap();
+    std::fs::rename(&partial, report).unwrap();
     std::thread::spawn(|| {
         std::thread::sleep(STAND_IN_LIFETIME);
         std::process::exit(0);
@@ -310,11 +374,12 @@ fn stand_in_procman() {
     let Ok(id) = std::env::var("STAND_IN_PROCMAN") else {
         return;
     };
+    let extra = std::env::var("STAND_IN_EXTRA").unwrap();
     let cwd = std::env::current_dir().unwrap();
     let report = cwd.join(format!("{id}.report"));
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let lab = Lab::new();
-        let script = lab.script(&id, &server_command(&report, ""));
+        let script = lab.script(&id, &server_command(&report, &extra));
         let cwd = Some(cwd.display().to_string());
         lab.pm.spawn(&script, cwd).await.unwrap();
         tokio::time::sleep(STAND_IN_LIFETIME).await;

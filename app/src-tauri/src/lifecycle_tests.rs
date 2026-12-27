@@ -1,5 +1,6 @@
 // What starting, stopping and restarting scripts does to real processes.
 
+use crate::commands::port::kill_port;
 use crate::commands::pty::PtyManager;
 use crate::events::UiEvents;
 use crate::free_orphaned_ports;
@@ -8,6 +9,7 @@ use crate::state::AppState;
 use crate::test_support::{port, save_in_editor, server_command, wait_until, Lab};
 use crate::types::{AutoRestartPolicy, LogStream, Script};
 use serde_json::json;
+use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -37,7 +39,7 @@ async fn stopping_a_script_leaves_the_other_servers_in_its_folder_running() {
 #[tokio::test]
 async fn stopping_a_script_ends_the_daemon_it_detached() {
     let lab = Lab::new();
-    let detach = server_command(&lab.report("daemon"), "STAND_IN_DETACH=1");
+    let detach = server_command(&lab.report("daemon"), "STAND_IN_BEHIND=daemon");
     let build = lab.script("build", &format!("{detach}; sleep 30"));
     lab.pm.spawn(&build, lab.cwd()).await.unwrap();
     let daemon = lab.server("daemon").await;
@@ -50,7 +52,7 @@ async fn stopping_a_script_ends_the_daemon_it_detached() {
 #[tokio::test]
 async fn stopping_a_script_in_a_terminal_ends_the_daemon_it_detached() {
     let lab = Lab::new();
-    let detach = server_command(&lab.report("daemon"), "STAND_IN_DETACH=1");
+    let detach = server_command(&lab.report("daemon"), "STAND_IN_BEHIND=daemon");
     let build = lab.script("build", &format!("{detach}; sleep 30"));
     let state = lab.state(lab.config(vec![build]));
     start_in_terminal(&lab, &state, "build").await.unwrap();
@@ -65,7 +67,7 @@ async fn stopping_a_script_in_a_terminal_ends_the_daemon_it_detached() {
 #[tokio::test]
 async fn stopping_a_script_leaves_a_shared_tool_it_woke_up_running() {
     let lab = Lab::new();
-    let detach = server_command(&lab.report("tool"), "STAND_IN_DETACH=1");
+    let detach = server_command(&lab.report("tool"), "STAND_IN_BEHIND=daemon");
     let build = lab.script("build", &format!("(cd / && {detach}); sleep 30"));
     lab.pm.spawn(&build, lab.cwd()).await.unwrap();
     let tool = lab.server("tool").await;
@@ -73,6 +75,55 @@ async fn stopping_a_script_leaves_a_shared_tool_it_woke_up_running() {
     lab.pm.kill("build").await.unwrap();
 
     assert!(tool.stays_up().await, "other work may depend on this tool");
+}
+
+/// A Gradle daemon is started by one script and then also runs the others of its project.
+#[tokio::test]
+async fn stopping_a_script_leaves_its_daemon_running_while_it_serves_another_script() {
+    let lab = Lab::new();
+    let extra = "STAND_IN_BEHIND=daemon STAND_IN_ALSO_FOR=worker";
+    let daemon = server_command(&lab.report("daemon"), extra);
+    let api = lab.script("api", &format!("{daemon}; sleep 30"));
+    lab.pm.spawn(&api, lab.cwd()).await.unwrap();
+    let (daemon, worker) = (lab.server("daemon").await, lab.server("worker").await);
+
+    lab.pm.kill("api").await.unwrap();
+
+    assert!(daemon.stays_up().await, "the other script runs in it");
+    assert!(worker.is_up(), "nobody stopped the other script");
+}
+
+/// Editors and tmux hand the environment they were started with on to their terminals.
+#[tokio::test]
+async fn stopping_a_script_leaves_a_server_running_that_the_user_started_in_its_editor() {
+    let lab = Lab::new();
+    let extra = "STAND_IN_BEHIND='daemon terminal'";
+    let editor = server_command(&lab.report("by-hand"), extra);
+    let web = lab.script("web", &format!("{editor}; sleep 30"));
+    lab.pm.spawn(&web, lab.cwd()).await.unwrap();
+    let by_hand = lab.server("by-hand").await;
+
+    lab.pm.kill("web").await.unwrap();
+
+    assert!(
+        by_hand.stays_up().await,
+        "procman did not start this server"
+    );
+}
+
+/// The start-up clean-up looks at declared ports only, so it may have missed this one.
+#[tokio::test]
+async fn stopping_a_script_ends_what_a_killed_procman_left_behind_of_it() {
+    let lab = Lab::new();
+    let (procman, left_behind) = lab.start_other_procman("web").await;
+    unsafe { libc::kill(procman as i32, libc::SIGKILL) };
+    let web = lab.script("web", &server_command(&lab.report("second"), ""));
+    lab.pm.spawn(&web, lab.cwd()).await.unwrap();
+    lab.server("second").await;
+
+    lab.pm.kill("web").await.unwrap();
+
+    assert!(left_behind.goes_down().await, "it is this script's server");
 }
 
 #[tokio::test]
@@ -151,6 +202,53 @@ async fn starting_procman_ends_what_a_killed_procman_left_behind() {
     assert!(server.goes_down().await, "the port must be free again");
 }
 
+/// Turborepo hands on only the variables it knows, so the server has no proof of its own.
+#[tokio::test]
+async fn starting_procman_ends_a_left_behind_server_whose_parent_has_the_proof() {
+    let lab = Lab::new();
+    let extra = "STAND_IN_BEHIND=runner";
+    let (procman, server) = lab.start_other_procman_as("web", extra).await;
+    unsafe { libc::kill(procman as i32, libc::SIGKILL) };
+    let mut web = lab.script("web", "turbo run dev");
+    web.ports = vec![port(server.port)];
+
+    free_orphaned_ports(&["web".into()], &lab.config(vec![web])).await;
+
+    assert!(server.goes_down().await, "the port must be free again");
+}
+
+#[tokio::test]
+async fn starting_procman_leaves_a_server_running_that_the_user_started_in_its_editor() {
+    let lab = Lab::new();
+    let extra = "STAND_IN_BEHIND='daemon terminal'";
+    let (procman, by_hand) = lab.start_other_procman_as("web", extra).await;
+    unsafe { libc::kill(procman as i32, libc::SIGKILL) };
+    let mut web = lab.script("web", "code . && pnpm dev");
+    web.ports = vec![port(by_hand.port)];
+
+    free_orphaned_ports(&["web".into()], &lab.config(vec![web])).await;
+
+    assert!(
+        by_hand.stays_up().await,
+        "procman did not start this server"
+    );
+}
+
+/// For example a container VM that publishes the script's port among others.
+#[tokio::test]
+async fn starting_procman_leaves_a_shared_tool_running_that_a_script_woke_up() {
+    let lab = Lab::new();
+    let extra = "cd / && STAND_IN_BEHIND=daemon";
+    let (procman, tool) = lab.start_other_procman_as("db", extra).await;
+    unsafe { libc::kill(procman as i32, libc::SIGKILL) };
+    let mut db = lab.script("db", "docker compose up");
+    db.ports = vec![port(tool.port)];
+
+    free_orphaned_ports(&["db".into()], &lab.config(vec![db])).await;
+
+    assert!(tool.stays_up().await, "other work may depend on this tool");
+}
+
 /// An editor that a script opened hands the script's environment on to its terminals, so a server
 /// the user starts there looks like something that script left behind.
 #[tokio::test]
@@ -167,6 +265,23 @@ async fn starting_procman_leaves_what_came_from_a_different_script_running() {
         server.stays_up().await,
         "it is not a leftover of this script"
     );
+}
+
+/// The user asked for exactly that, so it does not matter who started the holder.
+#[tokio::test]
+async fn killing_a_port_ends_whoever_holds_it() {
+    let lab = Lab::new();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let ignores_the_signal = "trap '' TERM;";
+    let by_hand = lab
+        .start_by_hand_as("by-hand", elsewhere.path(), ignores_the_signal)
+        .await;
+
+    kill_port(by_hand.port).await.unwrap();
+
+    assert!(by_hand.goes_down().await);
+    let unused = TcpListener::bind("127.0.0.1:0").unwrap().local_addr();
+    assert!(kill_port(unused.unwrap().port()).await.is_err());
 }
 
 // ---- Quitting -------------------------------------------------------------------------------
@@ -268,6 +383,23 @@ async fn a_script_that_ends_by_itself_is_over_while_something_it_started_goes_on
     let started = std::time::Instant::now();
     assert!(wait_until(|| !lab.pm.is_live("setup")).await);
     assert!(started.elapsed() < Duration::from_secs(3));
+}
+
+/// It has not got the signal that ended the script.
+#[tokio::test]
+async fn quitting_gives_a_daemon_that_left_the_script_the_configured_time_to_finish() {
+    let lab = Lab::new();
+    let extra = "STAND_IN_BEHIND=daemon STAND_IN_CLEANS_UP=1";
+    let daemon = server_command(&lab.report("db"), extra);
+    let script = lab.script("db", &format!("{daemon}; sleep 30"));
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    lab.server("db").await;
+    let mut config = lab.config(vec![script]);
+    config.settings.shutdown_timeout_ms = 5000;
+
+    stop_all_scripts(&lab.state(config), &lab.pm).await;
+
+    assert!(lab.has("cleaned-up"), "the daemon was cut off");
 }
 
 /// Refusing the start must not cut the stop short.
