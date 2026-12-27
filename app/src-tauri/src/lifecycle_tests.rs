@@ -254,7 +254,8 @@ async fn stopping_a_script_leaves_a_server_running_that_an_app_it_opened_runs_fo
 }
 
 /// `overmind start` and `tmux new -d 'pnpm dev'` give it a terminal. There, Turborepo starts it
-/// without the variable, and nginx overwrites the variable. A script can also detach Turborepo.
+/// without the variable, and nginx overwrites the variable. A script can also detach Turborepo,
+/// or a launcher that starts it like a job of a shell and is gone.
 #[tokio::test]
 async fn stopping_a_script_ends_a_server_that_a_daemon_runs_for_it() {
     for behind in [
@@ -265,6 +266,7 @@ async fn stopping_a_script_ends_a_server_that_a_daemon_runs_for_it() {
         "terminal watched",
         "terminal watched runner",
         "runner",
+        "opened",
     ] {
         let lab = Lab::new();
         let extra = format!("STAND_IN_BEHIND='daemon {behind}'");
