@@ -817,6 +817,19 @@ async fn a_script_that_is_stopped_in_its_terminal_is_not_offered_at_the_next_lau
     assert_eq!(offered().await, [""; 0]);
 }
 
+#[tokio::test]
+async fn a_script_that_is_stopped_in_its_terminal_gets_time_to_finish() {
+    let lab = Lab::new();
+    let script = runs_until_stopped("web", "sleep 0.7 && touch cleaned-up");
+    let state = lab.state(lab.config(vec![lab.script("web", &script)]));
+    let terminal = start_in_terminal(&lab, &state, "web").await.unwrap();
+    assert!(wait_until(|| lab.has("web.ready")).await);
+
+    terminal.stop(&lab).await.unwrap();
+
+    assert!(lab.has("cleaned-up"), "the script was cut off");
+}
+
 /// Its Restart button stops the script, too, but only to start it again.
 #[tokio::test]
 async fn a_script_whose_restart_in_its_terminal_fails_is_offered_at_the_next_launch() {
