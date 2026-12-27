@@ -167,9 +167,23 @@ impl Lab {
     }
 
     pub(crate) async fn start_other_procman_as(&self, id: &str, extra: &str) -> (u32, Server) {
+        self.other_procman(id, extra, "piped").await
+    }
+
+    /// Here it runs the script in a terminal.
+    pub(crate) async fn start_other_procman_with_a_terminal(
+        &self,
+        id: &str,
+        extra: &str,
+    ) -> (u32, Server) {
+        self.other_procman(id, extra, "terminal").await
+    }
+
+    async fn other_procman(&self, id: &str, extra: &str, how: &str) -> (u32, Server) {
         let procman = stand_in("stand_in_procman")
             .env("STAND_IN_PROCMAN", id)
             .env("STAND_IN_EXTRA", extra)
+            .env("STAND_IN_HOW", how)
             .current_dir(self.dir.path())
             .spawn()
             .unwrap();
@@ -509,8 +523,17 @@ fn stand_in_procman() {
     tokio::runtime::Runtime::new().unwrap().block_on(async {
         let lab = Lab::new();
         let script = lab.script(&id, &server_command(&report, &extra));
-        let cwd = Some(cwd.display().to_string());
-        lab.pm.spawn(&script, cwd).await.unwrap();
+        let cwd = cwd.display().to_string();
+        let terminals = PtyManager::new(UiEvents::none());
+        if std::env::var("STAND_IN_HOW").unwrap() == "terminal" {
+            let mut config = lab.config(vec![script]);
+            config.projects[0].path = cwd;
+            let state = lab.state(config);
+            let start = terminals.start_script("lab".into(), id, 80, 24, &state, &lab.pm);
+            start.await.unwrap();
+        } else {
+            lab.pm.spawn(&script, Some(cwd)).await.unwrap();
+        }
         tokio::time::sleep(STAND_IN_LIFETIME).await;
     });
 }

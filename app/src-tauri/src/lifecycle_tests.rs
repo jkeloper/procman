@@ -369,6 +369,24 @@ async fn starting_procman_ends_what_a_killed_procman_left_behind() {
     assert!(server.goes_down().await, "the port must be free again");
 }
 
+/// uvicorn and gunicorn outlive it, because they take the hang-up of their terminal as "reload".
+#[tokio::test]
+async fn starting_procman_ends_what_a_killed_procman_left_behind_in_a_terminal() {
+    let lab = Lab::new();
+    let hang_up = "trap '' HUP;";
+    let (procman, server) = lab
+        .start_other_procman_with_a_terminal("web", hang_up)
+        .await;
+    unsafe { libc::kill(procman as i32, libc::SIGKILL) };
+    assert!(server.stays_up().await, "the hang-up does not end it");
+    let mut web = lab.script("web", "uvicorn app:app --workers 2");
+    web.ports = vec![port(server.port)];
+
+    free_orphaned_ports(&["web".into()], &lab.config(vec![web])).await;
+
+    assert!(server.goes_down().await, "the port must be free again");
+}
+
 /// Turborepo hands on only the variables it knows, so the server has no proof of its own. Such a
 /// tool can also be a server itself.
 #[tokio::test]

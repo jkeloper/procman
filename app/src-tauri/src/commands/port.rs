@@ -905,6 +905,7 @@ pub(crate) fn build_declared_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{server_command, wait_until, Lab};
 
     fn spec(name: &str, number: u16, optional: bool) -> PortSpec {
         PortSpec {
@@ -1034,6 +1035,31 @@ mod tests {
         assert!(owned.contains(&102));
         assert!(owned.contains(&200));
         assert!(!owned.contains(&300));
+    }
+
+    /// A file watcher replaces it: it was listening a moment ago, and has ended since.
+    #[tokio::test]
+    async fn a_worker_that_has_just_ended_does_not_make_the_daemon_somebody_elses() {
+        let lab = Lab::new();
+        let detach = server_command(&lab.report("daemon"), "STAND_IN_BEHIND=daemon");
+        let web = lab.script("web", &format!("{detach}; sleep 30"));
+        lab.pm.spawn(&web, lab.cwd()).await.unwrap();
+        let daemon = lab.server("daemon").await.pid;
+        let mut ps = Command::new("ps");
+        let ps = ps.args(["-ax", "-o", "pid=,ppid=,pgid="]).output().unwrap();
+        let (_, children) = process_ownership_maps(&String::from_utf8_lossy(&ps.stdout));
+        let worker = children[&daemon][0];
+        assert!(wait_until(|| ProcessIdentity::of(worker).is_none()).await);
+
+        let root = PortOwnerRoot {
+            root_pid: lab.pm.list()[0].pid,
+            project_id: "lab".into(),
+            script_id: "web".into(),
+        };
+        let ports = [info(3000, daemon, "node"), info(3001, worker, "node")];
+        let owners = PortOwnershipCache::build(&ports, &[root]);
+
+        assert!(owners.owned_by_script(daemon, "web"));
     }
 
     #[test]
