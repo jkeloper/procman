@@ -1,6 +1,7 @@
 use crate::events::UiEvents;
 use crate::process::{command_line_for_script, script_env, ProcessManager, KILL_POLL_INTERVAL_MS};
 use crate::state::AppState;
+use crate::types::SHUTDOWN_TIMEOUT_MS_DEFAULT;
 use dashmap::DashMap;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
@@ -43,7 +44,7 @@ pub struct PtyExitEvent {
 /// (snapshot). Process lifecycle — kill, crash classification, metrics,
 /// session-restore — is owned by `ProcessManager` via `register_pty` /
 /// `notify_pty_exit`. No `ChildKiller` is held here: kill routes through
-/// `pm.kill(script_id)` so PTY and piped processes share the same
+/// `pm.stop_for_good` so PTY and piped processes share the same
 /// killpg/grace/sweep sequence.
 struct PtySession {
     info: PtySessionInfo,
@@ -120,7 +121,7 @@ impl PtyManager {
     }
 
     /// WS9: remove the I/O session and route the actual process kill through
-    /// `ProcessManager::kill`, so a PTY stop goes through the same
+    /// `ProcessManager::stop_for_good`, so a PTY stop goes through the same
     /// killpg → grace → SIGKILL → orphan-sweep sequence as a piped stop. The
     /// I/O session (reader/writer/buffer) is dropped here; the pm entry is
     /// torn down by `kill` (and the wait-thread's `notify_pty_exit`). No-op
@@ -132,7 +133,8 @@ impl PtyManager {
         let script_id = session.info.script_id.clone();
         // Drop our I/O handles before killing so the reader thread sees EOF.
         drop(session);
-        pm.kill(&script_id).await
+        pm.stop_for_good(&script_id, SHUTDOWN_TIMEOUT_MS_DEFAULT)
+            .await
     }
 
     /// WS9: drop a leftover I/O session for `script_id` without killing the
