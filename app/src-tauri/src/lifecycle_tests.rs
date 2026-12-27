@@ -4,7 +4,6 @@ use crate::commands::port::{kill_port, list_ports};
 use crate::commands::pty::PtyManager;
 use crate::events::UiEvents;
 use crate::free_orphaned_ports;
-use crate::origin::ProcessIdentity;
 use crate::process::{ProcessSnapshot, RuntimeStatus};
 use crate::quit::stop_all_scripts;
 use crate::state::AppState;
@@ -466,23 +465,42 @@ async fn stopping_a_script_ends_its_daemon_even_if_that_ignores_the_signal() {
     assert!(daemon.goes_down().await, "nobody would end it later");
 }
 
-/// Many programs take a second signal as "right now": `docker compose up`, servers that use
-/// `process.once`. Here, the script and its daemon do.
-#[tokio::test(flavor = "multi_thread")]
-async fn quitting_does_not_cut_short_a_stop_that_is_under_way() {
+/// Quit at some `moment` of a stop that has more time than is configured.
+async fn quit_during_a_stop(moment: fn(&Lab) -> bool) {
     let lab = Lab::new();
     let script = start_with_a_daemon_that_cleans_up(&lab, str::to_string).await;
     let mut config = lab.config(vec![script]);
-    config.settings.shutdown_timeout_ms = 5000;
+    config.settings.shutdown_timeout_ms = 250;
     let state = lab.state(config);
 
     let pm = lab.pm.clone();
     let stop = tokio::spawn(async move { pm.kill_with_timeout("db", 5000).await });
-    assert!(wait_until(|| lab.has("db.stopping")).await);
+    assert!(wait_until(|| moment(&lab)).await);
     stop_all_scripts(&state, &lab.pm).await;
 
+    assert_eq!(cleaned_up(&lab), [true, true]);
     stop.await.unwrap().unwrap();
-    assert_eq!(cleaned_up(&lab), [true, true], "told twice");
+}
+
+fn the_script_cleans_up(lab: &Lab) -> bool {
+    lab.has("db.stopping")
+}
+
+fn only_the_daemon_is_left(lab: &Lab) -> bool {
+    !lab.pm.is_live("db")
+}
+
+/// Many programs take a second signal as "right now": `docker compose up`, servers that use
+/// `process.once`. Here, the script and its daemon do.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_does_not_cut_short_a_stop_that_is_under_way() {
+    quit_during_a_stop(the_script_cleans_up).await;
+}
+
+/// Nobody would end it later.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_waits_for_a_stop_that_still_has_to_end_a_daemon() {
+    quit_during_a_stop(only_the_daemon_is_left).await;
 }
 
 /// Such as a phone that has lost its connection. A later stop cannot make up for it: once the
@@ -501,31 +519,12 @@ async fn a_stop_is_carried_out_even_if_whoever_asked_for_it_is_gone() {
     assert!(wait_until(|| cleaned_up(&lab) == [true, true]).await);
 }
 
-/// The same goes for the stop that quitting makes.
-#[tokio::test(flavor = "multi_thread")]
-async fn quitting_waits_for_a_stop_that_has_yet_to_tell_a_daemon() {
-    let lab = Lab::new();
-    let script = start_with_a_daemon_that_cleans_up(&lab, behind_a_shell).await;
-    let mut config = lab.config(vec![script]);
-    config.settings.shutdown_timeout_ms = 5000;
-    let state = lab.state(config);
-    let shell = ProcessIdentity::of(lab.pm.list()[0].pid).unwrap();
-
-    let pm = lab.pm.clone();
-    let stop = tokio::spawn(async move { pm.kill_with_timeout("db", 5000).await });
-    assert!(wait_until(|| !shell.is_alive()).await);
-    assert!(
-        lab.pm.is_live("db"),
-        "the program behind it is not done yet"
-    );
-    stop_all_scripts(&state, &lab.pm).await;
-
-    assert_eq!(cleaned_up(&lab), [true, true], "procman is gone too soon");
-    stop.await.unwrap().unwrap();
-}
-
-/// What the page gets for `command` while a stop of the script still has to end its daemon.
-async fn ask_during_a_stop(command: &'static str, declares_the_port: bool) -> serde_json::Value {
+/// What the page gets for `command` at some `moment` of a stop.
+async fn ask_during_a_stop(
+    command: &'static str,
+    declares_the_port: bool,
+    moment: fn(&Lab) -> bool,
+) -> serde_json::Value {
     let lab = Lab::new();
     let mut script = start_with_a_daemon_that_cleans_up(&lab, str::to_string).await;
     script.command = "sleep 30".into();
@@ -536,7 +535,7 @@ async fn ask_during_a_stop(command: &'static str, declares_the_port: bool) -> se
 
     let pm = lab.pm.clone();
     let stop = tokio::spawn(async move { pm.kill_with_timeout("db", 5000).await });
-    assert!(wait_until(|| !lab.pm.is_live("db")).await);
+    assert!(wait_until(|| moment(&lab)).await);
     // The page also looks at the ports, and what it sees is kept for a moment.
     let look = tokio::spawn(async {
         loop {
@@ -553,16 +552,21 @@ async fn ask_during_a_stop(command: &'static str, declares_the_port: bool) -> se
     answer
 }
 
-/// The daemon holds the port until then. That is no conflict with somebody else.
+/// Its daemon holds the port until then. That is no conflict with somebody else.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_start_waits_for_the_daemon_that_the_last_stop_still_has_to_end() {
-    let (started, started_with_port, conflicts) = tokio::join!(
-        tokio::spawn(ask_during_a_stop("spawn_process", false)),
-        tokio::spawn(ask_during_a_stop("spawn_process", true)),
-        tokio::spawn(ask_during_a_stop("check_port_conflicts", true)),
+async fn a_start_waits_for_a_stop_that_is_under_way() {
+    let ask = |command, declares_the_port, moment| {
+        tokio::spawn(ask_during_a_stop(command, declares_the_port, moment))
+    };
+    let (early, late, with_a_port, conflicts) = tokio::join!(
+        ask("spawn_process", false, the_script_cleans_up),
+        ask("spawn_process", false, only_the_daemon_is_left),
+        ask("spawn_process", true, only_the_daemon_is_left),
+        ask("check_port_conflicts", true, only_the_daemon_is_left),
     );
-    assert!(started.unwrap().is_number());
-    assert!(started_with_port.unwrap().is_number());
+    for started in [early, late, with_a_port] {
+        assert!(started.unwrap().is_number());
+    }
     assert_eq!(conflicts.unwrap(), json!([]));
 }
 
