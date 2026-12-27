@@ -557,7 +557,7 @@ mod tests {
             }
         }
 
-        assert!(fewest * 4 >= most * 3, "{fewest} of {most} lines were left");
+        assert!(fewest * 5 >= most * 4, "{fewest} of {most} lines were left");
         let file = std::fs::metadata(tmp.path().join("logs.db")).unwrap().len();
         assert!(file * 10 <= LIMIT * 11, "the file grew to {file} bytes");
         // The oldest lines went, from the search index as well.

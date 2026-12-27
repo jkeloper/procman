@@ -792,14 +792,19 @@ async fn a_script_whose_folder_is_gone_does_not_run_in_a_terminal() {
         .unwrap();
     let ran = lab.dir.path().join("ran");
     let clean = lab.script("clean", &format!("touch '{}'", ran.display()));
-    let mut config = lab.config(vec![clean]);
-    let gone = lab.dir.path().join("gone").display().to_string();
-    config.projects[0].path = gone.clone();
+    std::fs::write(lab.dir.path().join("a-file"), "").unwrap();
 
-    let started = start_in_terminal(&lab, &lab.state(config), "clean").await;
+    for not_a_folder in ["gone", "a-file"] {
+        let path = lab.dir.path().join(not_a_folder).display().to_string();
+        let mut config = lab.config(vec![clean.clone()]);
+        config.projects[0].path = path.clone();
 
-    let error = started.err().expect("there is no folder to run in");
-    assert!(error.contains(&gone), "{error}");
+        let started = start_in_terminal(&lab, &lab.state(config), "clean").await;
+
+        let error = started.err().expect("there is no folder to run in");
+        assert!(error.contains(&path), "{error}");
+    }
+
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!ran.exists());
     assert!(lab.pm.is_live("clean"), "the run there was must stay");

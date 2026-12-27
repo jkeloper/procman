@@ -115,6 +115,7 @@ mod tests {
     use notify::event::{CreateKind, ModifyKind, RemoveKind};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     const LONGER_THAN_THE_DEBOUNCE: Duration = DEBOUNCE.saturating_mul(3);
@@ -133,10 +134,15 @@ mod tests {
 
     impl Watched {
         fn new() -> Self {
+            Self::after_reading(|shop| shop)
+        }
+
+        /// `read` gives what procman got from the file when it started.
+        fn after_reading(read: impl FnOnce(AppConfig) -> AppConfig) -> Self {
             let lab = Lab::new();
             let mut config = lab.config(vec![]);
             config.projects[0].name = "shop".into();
-            let state = Arc::new(lab.state(config));
+            let state = Arc::new(lab.state(read(config)));
             let reported = Arc::default();
             let watched = Self {
                 lab,
@@ -192,6 +198,17 @@ mod tests {
         assert!(watched.reported().is_empty(), "{:?}", watched.reported());
     }
 
+    /// For example at login, while a sync tool replaces it.
+    #[tokio::test]
+    async fn projects_are_not_lost_if_the_file_is_missing_just_when_procman_starts() {
+        let watched = Watched::after_reading(|_shop| AppConfig::default());
+
+        wait_until(|| watched.reported() == [["shop"]]).await;
+        watched.change_the_theme().await;
+
+        assert_eq!(watched.on_disk(), ["shop"]);
+    }
+
     #[tokio::test]
     async fn a_file_that_was_missing_for_a_moment_is_read_when_it_is_back() {
         let watched = Watched::new();
@@ -243,16 +260,26 @@ mod tests {
     #[test]
     fn a_file_that_is_still_being_written_is_not_read_yet() {
         let file = Path::new("/procman/config.yaml");
-        let (tx, rx) = channel();
-        for step in [
+        let steps = [
             EventKind::Remove(RemoveKind::File),
             EventKind::Create(CreateKind::File),
             EventKind::Modify(ModifyKind::Any),
-        ] {
-            tx.send(Ok(Event::new(step).add_path(file.into()))).unwrap();
-        }
+        ];
+        // Longer than the debounce in all, but with much shorter pauses.
+        let steps = steps.into_iter().cycle().take(6);
+        let (tx, rx) = channel();
+        let done = AtomicUsize::new(0);
 
-        assert!(wait_for_change(&rx, file));
-        assert!(rx.try_recv().is_err(), "it was read before the last step");
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                for step in steps {
+                    thread::sleep(DEBOUNCE / 4);
+                    done.fetch_add(1, Ordering::SeqCst);
+                    tx.send(Ok(Event::new(step).add_path(file.into()))).unwrap();
+                }
+            });
+            assert!(wait_for_change(&rx, file));
+            assert_eq!(done.load(Ordering::SeqCst), 6, "it was read too early");
+        });
     }
 }
