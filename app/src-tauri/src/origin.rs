@@ -73,7 +73,7 @@ impl Origin {
     /// anybody: a Gradle daemon and VS Code give what they run the environment of whoever asked,
     /// so a server without the variable was started by hand.
     pub(crate) fn of(pid: u32) -> Option<Self> {
-        let parent = |pid: &u32| Some(bsd_info(*pid)?.pbi_ppid);
+        let parent = |pid: &u32| Some(Process::of(*pid)?.parent);
         let up_to_procman: Vec<u32> = std::iter::successors(Some(pid), parent)
             .take_while(|pid| *pid > 1 && *pid != std::process::id())
             .collect();
@@ -113,16 +113,49 @@ impl Origin {
     }
 }
 
+/// What macOS tells about every process. Of one that belongs to another user it tells no more, and
+/// `screen` puts one between itself and what it runs: `login`, which belongs to root.
+struct Process {
+    parent: u32,
+    group: u32,
+    terminal: u32,
+    ignored_signals: u32,
+}
+
+impl Process {
+    fn of(pid: u32) -> Option<Self> {
+        // The libc crate lacks `struct kinfo_proc` from macOS's sys/sysctl.h. It has 648 bytes.
+        let mib = [
+            libc::CTL_KERN,
+            libc::KERN_PROC,
+            libc::KERN_PROC_PID,
+            pid as c_int,
+        ];
+        let info = sysctl(mib, 648)?;
+        let field = |offset| Some(u32::from_ne_bytes(*info.get(offset..)?.first_chunk()?));
+        Some(Self {
+            ignored_signals: field(232)?, // kp_proc.p_sigignore
+            parent: field(560)?,          // kp_eproc.e_ppid
+            group: field(564)?,           // kp_eproc.e_pgid
+            terminal: field(572)?,        // kp_eproc.e_tdev
+        })
+    }
+
+    fn ignores(&self, signal: c_int) -> bool {
+        self.ignored_signals & (1 << (signal - 1)) != 0
+    }
+}
+
 /// Whether a process was started by hand: in a terminal, an interactive shell gives every command a
 /// process group. Editors and tmux hand the environment they were started with on to such shells,
 /// so there it does not tell who started something. The terminals that procman gives its scripts
 /// do not count, nor does the one that procman itself has while it is being developed.
 fn is_shell_job(pid: u32) -> bool {
-    let Some(info) = bsd_info(pid) else {
+    let Some(process) = Process::of(pid) else {
         return false;
     };
     let session_of = |pid| unsafe { libc::getsid(pid as c_int) as u32 };
-    let parent_of = |pid| bsd_info(pid).map(|info| info.pbi_ppid);
+    let parent_of = |pid| Process::of(pid).map(|process| process.parent);
     let (procman, session) = (std::process::id(), session_of(pid));
     let in_procmans_terminal =
         session == session_of(procman) || parent_of(session) == Some(procman);
@@ -132,25 +165,15 @@ fn is_shell_job(pid: u32) -> bool {
         let maker = parent_of(group).filter(|maker| *maker != 1);
         group != session && maker.and_then(is_interactive_shell).unwrap_or(true)
     };
-    info.e_tdev != NO_TERMINAL && !in_procmans_terminal && made_by_a_shell(info.pbi_pgid)
+    process.terminal != NO_TERMINAL && !in_procmans_terminal && made_by_a_shell(process.group)
 }
 
 /// Such a shell ignores both of these signals (measured: zsh, bash, sh, dash and tcsh; ksh handles
 /// SIGTSTP). One of them tells nothing, because it can be handed on to whatever is run: tmux does
 /// that with SIGTTOU, and `screen` with SIGTSTP.
 fn is_interactive_shell(pid: u32) -> Option<bool> {
-    // The libc crate lacks `struct kinfo_proc` from macOS's sys/sysctl.h. It has 648 bytes, with
-    // the ignored signals (`kp_proc.p_sigignore`) in the four from 232 on.
-    let mib = [
-        libc::CTL_KERN,
-        libc::KERN_PROC,
-        libc::KERN_PROC_PID,
-        pid as c_int,
-    ];
-    let info = sysctl(mib, 648)?;
-    let ignored = u32::from_ne_bytes(*info.get(232..)?.first_chunk()?);
-    let ignores = |signal: c_int| ignored & (1 << (signal - 1)) != 0;
-    Some(ignores(libc::SIGTSTP) && ignores(libc::SIGTTOU))
+    let process = Process::of(pid)?;
+    Some(process.ignores(libc::SIGTSTP) && process.ignores(libc::SIGTTOU))
 }
 
 /// Whether anybody can ask a process for something: it has left whoever started it, and listens on
@@ -246,6 +269,12 @@ mod tests {
             ..this
         };
         assert!(!earlier.is_alive());
+    }
+
+    /// Such as `login`, through which `screen` starts everything, and as launchd.
+    #[test]
+    fn the_parent_of_a_process_of_another_user_is_known() {
+        assert_eq!(Process::of(1).unwrap().parent, 0);
     }
 
     #[test]
