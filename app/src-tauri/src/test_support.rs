@@ -53,6 +53,7 @@ impl Server {
 pub(crate) struct Lab {
     pub(crate) dir: tempfile::TempDir,
     pub(crate) pm: ProcessManager,
+    pub(crate) ui: UiEvents,
     /// Both are ended when the test is over, passed or not.
     servers: Mutex<Vec<u32>>,
     children: Mutex<Vec<Child>>,
@@ -64,9 +65,11 @@ impl Lab {
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let dir = tempfile::tempdir_in(temp).unwrap();
         let runtime = RuntimeStore::load(dir.path().join("runtime.json")).unwrap();
+        let ui = UiEvents::none();
         Self {
             dir,
-            pm: ProcessManager::new(UiEvents::none(), runtime),
+            pm: ProcessManager::new(ui.clone(), runtime),
+            ui,
             servers: Mutex::new(Vec::new()),
             children: Mutex::new(Vec::new()),
         }

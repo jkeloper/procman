@@ -1829,6 +1829,31 @@ mod tests {
         assert!(ended.is_ok(), "it is still there");
     }
 
+    /// The page shows a script as running until it hears otherwise.
+    #[tokio::test]
+    async fn the_page_hears_that_a_terminal_run_has_stopped_even_if_the_stop_is_over_first() {
+        let lab = crate::test_support::Lab::new();
+        let mut program = Command::new("/bin/sleep")
+            .arg("20")
+            .process_group(0)
+            .spawn()
+            .unwrap();
+        let run = lab.pm.register_pty("api", program.id().unwrap()).await;
+        let (generation, _, exited) = run.unwrap();
+
+        let ends = async {
+            program.wait().await.unwrap();
+            exited.store(true, Ordering::SeqCst);
+        };
+        let (stopped, ()) = tokio::join!(lab.pm.kill("api"), ends);
+        stopped.unwrap();
+        lab.pm.notify_pty_exit("api", generation, None, false).await;
+
+        let statuses = lab.ui.reported("process://status");
+        let statuses: Vec<_> = statuses.iter().map(|event| &event["status"]).collect();
+        assert_eq!(statuses, ["running", "stopped"]);
+    }
+
     #[test]
     fn generation_counter_increments_monotonically() {
         let counter = Arc::new(AtomicU64::new(0));
