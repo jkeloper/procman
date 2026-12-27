@@ -18,6 +18,7 @@ use crate::types::{
 use dashmap::{mapref::entry::Entry, DashMap};
 use rand::Rng;
 use serde::Serialize;
+use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
@@ -173,6 +174,8 @@ struct Managed {
     command: String,
     log_buffer: Arc<Mutex<LogBuffer>>,
     killed_by_user: Arc<AtomicBool>,
+    /// What a stop has told to end: `pid` for the whole group, and daemons.
+    told: Arc<Mutex<HashSet<u32>>>,
     /// Set by the watcher task when child.wait() returns. kill() polls this.
     exited: Arc<AtomicBool>,
     /// What an automatic restart starts: the script as it was when this run
@@ -434,6 +437,7 @@ impl ProcessManager {
             command: command_line,
             log_buffer: Arc::clone(&log_buffer),
             killed_by_user: Arc::clone(&killed),
+            told: Arc::default(),
             exited: Arc::clone(&exited),
             restarts_as: Some(Arc::clone(&restarts_as)),
         };
@@ -729,16 +733,15 @@ impl ProcessManager {
         let run = match self.procs.entry(id.to_string()) {
             Entry::Occupied(run) => {
                 let run = run.get();
-                let told = run.killed_by_user.swap(true, Ordering::SeqCst);
-                Some((run.pid, Arc::clone(&run.exited), run.generation, told))
+                run.killed_by_user.store(true, Ordering::SeqCst);
+                let (exited, told) = (Arc::clone(&run.exited), Arc::clone(&run.told));
+                Some((run.pid, exited, run.generation, told))
             }
             Entry::Vacant(_) => {
                 self.restarts.remove(id);
                 None
             }
         };
-        // `told`: another stop is under way. It is not told again, because many
-        // programs take a second SIGTERM as "right now" and skip their clean-up.
         let Some((pid, exited_flag, generation, told)) = run else {
             emit_shutdown(
                 &self.app,
@@ -790,8 +793,13 @@ impl ProcessManager {
             Vec::new()
         };
 
+        // Another stop can be under way, or have broken off. Do not repeat what it
+        // said: many programs take a second SIGTERM as "right now" and skip their
+        // clean-up.
+        let first_to_tell = |pid: u32| told.lock().unwrap().insert(pid);
+
         // SIGTERM the process group
-        if !told && !exited_flag.load(Ordering::SeqCst) {
+        if !exited_flag.load(Ordering::SeqCst) && first_to_tell(pid) {
             unsafe {
                 libc::killpg(pid as i32, libc::SIGTERM);
             }
@@ -851,8 +859,8 @@ impl ProcessManager {
         // Port holders that are still there have left the group (detached
         // daemons, setsid'd children, etc.). They have not been told yet, and
         // get what is left of the time.
-        if !told {
-            for holder in &port_holders {
+        for holder in &port_holders {
+            if first_to_tell(holder.pid) {
                 holder.signal(libc::SIGTERM);
             }
         }
@@ -949,6 +957,7 @@ impl ProcessManager {
             command: String::new(),
             log_buffer: Arc::new(Mutex::new(LogBuffer::new(cap.max(100)))),
             killed_by_user: Arc::clone(&killed),
+            told: Arc::default(),
             exited: Arc::clone(&exited),
             // The user drives the terminal.
             restarts_as: None,
