@@ -357,7 +357,11 @@ impl ProcessManager {
         };
 
         // Ensure previous instance is fully exited before respawning (UNI-2).
+        // A run that is there when a restart is due has replaced it.
         if self.procs.contains_key(&script.id) {
+            if restart_of.is_some() {
+                return Err(format!("the restart was cancelled: {}", script.id));
+            }
             self.kill(&script.id).await?;
         }
 
@@ -1717,6 +1721,22 @@ mod tests {
         assert!(restart.await.is_err());
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert!(!lab.has("started") && !lab.pm.is_running("api"));
+    }
+
+    /// The start by hand comes after the restart was found to be due.
+    #[tokio::test]
+    async fn a_restart_does_not_end_the_run_that_replaced_it() {
+        let lab = crate::test_support::Lab::new();
+        let script = lab.script("api", "sleep 30");
+        let by_hand = lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+        let cancelled = Some(99);
+
+        let pm = lab.pm.clone();
+        let restart = pm.spawn_inner(script, lab.cwd(), Arc::default(), cancelled);
+
+        assert!(restart.await.is_err());
+        assert!(lab.pm.is_live("api"), "the run started by hand was ended");
+        assert_eq!(lab.pm.script_id_by_pid(by_hand).as_deref(), Some("api"));
     }
 
     #[test]
