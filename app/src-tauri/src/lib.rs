@@ -8,7 +8,7 @@
 //     the frontend can call. Missing entries = "command not found" errors.
 //   - `.setup(|app| …)` runs once at startup for initialization.
 
-// Tauri commands take many fields (create_script has 9). Refactoring to a struct per command
+// Tauri commands take many fields (create_script has 10). Refactoring to a struct per command
 // is a deliberate S6+ task; until then, allow the clippy warning crate-wide.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 

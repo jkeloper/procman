@@ -156,13 +156,13 @@ describe('ScriptEditor saving', () => {
   });
 
   // config.yaml may have been edited elsewhere while the list on screen stayed the same.
-  it('does not send what was not touched here', async () => {
+  it.each([true, false])('does not send what was not touched here', async (scheduled) => {
     await renderEditor(
       mkScript({
         ports: [{ name: 'web', number: 3000, bind: '127.0.0.1', optional: false, note: null }],
         depends_on: ['db'],
         env_file: '.env.local',
-        schedule: { enabled: false, cron: '0 2 * * *' },
+        schedule: { cron: '0 2 * * *', enabled: scheduled },
         auto_restart_policy: policy,
       }),
     );

@@ -100,6 +100,7 @@ export const api = {
     ports?: PortSpec[],
     dependsOn?: string[],
     schedule?: ScheduleSpec | null,
+    autoRestartPolicy?: AutoRestartPolicy | null,
   ) =>
     call(
       'create_script',
@@ -112,6 +113,7 @@ export const api = {
         ports: ports ?? [],
         dependsOn: dependsOn ?? [],
         schedule: schedule ?? null,
+        autoRestartPolicy: autoRestartPolicy ?? null,
       },
       ScriptSchema,
     ),
