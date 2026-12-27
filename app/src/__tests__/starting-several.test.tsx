@@ -30,15 +30,20 @@ const projects: Project[] = [
 ];
 const reason = 'port :6379 is already used by pid 4711 (redis-server)';
 let webIsUp: Promise<void>;
+let listIsEmpty: Promise<void>;
 
 beforeEach(() => {
   webIsUp = Promise.resolve();
+  listIsEmpty = Promise.resolve();
   invoke.mockReset();
   invoke.mockImplementation(async (command: string, args?: { scriptId?: string }) => {
     const members = ['web', 'redis'].map((script_id) => ({ project_id: 'p1', script_id }));
     switch (command) {
       case 'last_running_ordered':
         return ['web', 'redis'];
+      case 'clear_last_running':
+        await listIsEmpty;
+        return null;
       case 'spawn_process':
         if (args?.scriptId === 'redis') throw reason;
         await webIsUp;
@@ -79,9 +84,11 @@ it.each([
   expect(screen.queryByText(/shop\/web:/)).toBeNull();
 });
 
-// A script waits up to 30 s for those it depends on. Closing the dialog empties the list of what
-// to offer at the next launch, so it must not stay open while scripts are already starting.
-it('the last session is started without waiting for its slowest script', async () => {
+// Emptying the list of what to offer at the next launch takes out whatever has started before.
+// A start can take 30 s, because a script waits for those it depends on.
+it('the last session starts once, with an empty list, and each refusal is shown at once', async () => {
+  let emptied = () => {};
+  listIsEmpty = new Promise((done) => (emptied = done));
   webIsUp = new Promise(() => {});
   render(
     <ToastProvider>
@@ -89,10 +96,21 @@ it('the last session is started without waiting for its slowest script', async (
     </ToastProvider>,
   );
   const start = await screen.findByText('Start all (2)');
-  await act(async () => void fireEvent.click(start));
+  invoke.mockClear();
+  const sent = () => invoke.mock.calls.map(([command, args]) => [command, args?.scriptId]);
 
-  expect(screen.getByText(`shop/redis: ${reason}`)).toBeInTheDocument();
+  // The button is still there while the dialog closes.
+  await act(async () => {
+    fireEvent.click(start);
+    fireEvent.click(start);
+  });
   expect(screen.queryByRole('dialog')).toBeNull();
-  const emptied = invoke.mock.calls.filter(([command]) => command === 'clear_last_running');
-  expect(emptied).toHaveLength(1);
+  expect(sent()).toEqual([['clear_last_running', undefined]]);
+
+  await act(async () => emptied());
+  expect(sent().slice(1)).toEqual([
+    ['spawn_process', 'web'],
+    ['spawn_process', 'redis'],
+  ]);
+  expect(screen.getByText(`shop/redis: ${reason}`)).toBeInTheDocument();
 });
