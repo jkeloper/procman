@@ -53,7 +53,7 @@ impl Server {
 pub(crate) struct Lab {
     pub(crate) dir: tempfile::TempDir,
     pub(crate) pm: ProcessManager,
-    pub(crate) ui: UiEvents,
+    ui: UiEvents,
     /// Both are ended when the test is over, passed or not.
     servers: Mutex<Vec<u32>>,
     children: Mutex<Vec<Child>>,
@@ -73,6 +73,13 @@ impl Lab {
             servers: Mutex::new(Vec::new()),
             children: Mutex::new(Vec::new()),
         }
+    }
+
+    /// What a page has heard about the scripts, in order.
+    pub(crate) fn statuses(&self) -> Vec<String> {
+        let events = self.ui.reported("process://status");
+        let status = |event: &serde_json::Value| event["status"].as_str().unwrap().to_string();
+        events.iter().map(status).collect()
     }
 
     pub(crate) fn cwd(&self) -> Option<String> {

@@ -678,6 +678,18 @@ async fn a_crashed_script_restarts() {
     assert!(lab.pm.is_live("api"));
 }
 
+/// The signal ends it, but a crash would send the user a notification.
+#[tokio::test]
+async fn a_script_that_is_stopped_is_not_reported_as_crashed() {
+    let lab = Lab::new();
+    let script = lab.script("api", "sleep 30");
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+
+    lab.pm.kill("api").await.unwrap();
+
+    assert_eq!(lab.statuses(), ["running", "stopped"]);
+}
+
 /// How often a script starts that crashes and, while it waits for its restart, is stopped by
 /// `command`.
 async fn starts_despite(command: &str, args: serde_json::Value) -> usize {
