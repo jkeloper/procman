@@ -916,6 +916,25 @@ async fn a_script_that_waits_for_its_restart_can_be_stopped_in_every_way() {
     assert_eq!(started, (1, 1, 1, 1, 1, 1));
 }
 
+/// "Stop all" cannot tell a script that waits for its restart from one that has given up.
+#[tokio::test]
+async fn stopping_a_script_that_has_given_up_leaves_it_as_it_is() {
+    let lab = Lab::new();
+    let script = lab.script("api", "echo the reason; exit 3");
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    assert!(wait_until(|| !lab.pm.is_live("api")).await);
+
+    let state = Arc::new(lab.state(lab.config(vec![script])));
+    call_from_page(&lab, &state, "kill_process", json!({ "scriptId": "api" }));
+
+    let log = lab.pm.log_tail("api", 10).into_iter().map(|line| line.text);
+    assert_eq!(log.collect::<Vec<_>>(), ["the reason"]);
+    assert_eq!(
+        lab.pm.runtime_store().snapshot().await.last_running,
+        ["api"]
+    );
+}
+
 #[tokio::test]
 async fn dismissing_leaves_a_running_script_alone() {
     let lab = Lab::new();
