@@ -476,10 +476,12 @@ async fn quit_during_a_stop(moment: fn(&Lab) -> bool) {
     let pm = lab.pm.clone();
     let stop = tokio::spawn(async move { pm.kill_with_timeout("db", 5000).await });
     assert!(wait_until(|| moment(&lab)).await);
+    assert!(lab.pm.is_stopping(), "the window must wait for it");
     stop_all_scripts(&state, &lab.pm).await;
 
     assert_eq!(cleaned_up(&lab), [true, true]);
     stop.await.unwrap().unwrap();
+    assert!(!lab.pm.is_stopping());
 }
 
 fn the_script_cleans_up(lab: &Lab) -> bool {
