@@ -521,6 +521,53 @@ async fn a_stop_is_carried_out_even_if_whoever_asked_for_it_is_gone() {
     assert!(wait_until(|| cleaned_up(&lab) == [true, true]).await);
 }
 
+fn group_all(scripts: &[&str]) -> Group {
+    let member = |id: &&str| GroupMember {
+        project_id: "lab".into(),
+        script_id: id.to_string(),
+    };
+    Group {
+        id: "all".into(),
+        name: "all".into(),
+        members: scripts.iter().map(member).collect(),
+    }
+}
+
+/// What procman would offer to start at the next launch if it ended while `command` stops
+/// `slow`, which depends on `db`.
+async fn offered_during_a_stop(command: &'static str, args: serde_json::Value) -> Vec<String> {
+    let lab = Arc::new(Lab::new());
+    let db = lab.script("db", "sleep 30");
+    let mut slow = lab.script("slow", &runs_until_stopped("slow", "sleep 1"));
+    slow.depends_on = vec!["db".into()];
+    for script in [&db, &slow] {
+        lab.pm.spawn(script, lab.cwd()).await.unwrap();
+    }
+    assert!(wait_until(|| lab.has("slow.ready")).await);
+    let mut config = lab.config(vec![db, slow]);
+    config.groups = vec![group_all(&["db", "slow"])];
+    let state = Arc::new(lab.state(config));
+
+    let page = Arc::clone(&lab);
+    let stop = tokio::task::spawn_blocking(move || call_from_page(&page, &state, command, args));
+    assert!(wait_until(|| lab.has("slow.stopping")).await);
+    let offered = lab.pm.runtime_store().snapshot().await.last_running;
+
+    stop.await.unwrap();
+    offered
+}
+
+/// Not only when the stop is over: procman may quit, or a phone hang up, before that.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_is_told_to_stop_is_not_offered_at_the_next_launch() {
+    let offered = tokio::join!(
+        offered_during_a_stop("kill_process", json!({ "scriptId": "slow" })),
+        offered_during_a_stop("stop_script_graceful", json!({ "scriptId": "db" })),
+        offered_during_a_stop("stop_group", json!({ "id": "all" })),
+    );
+    assert_eq!(offered, (vec!["db".to_string()], vec![], vec![]));
+}
+
 /// What the page gets for `command` at some `moment` of a stop.
 async fn ask_during_a_stop(
     command: &'static str,
@@ -787,14 +834,7 @@ async fn starts_despite(command: &str, args: serde_json::Value) -> usize {
     let lab = Lab::new();
     wait_for_restart(&lab).await;
     let mut config = lab.config(vec![crashes(&lab, 99)]);
-    config.groups = vec![Group {
-        id: "all".into(),
-        name: "all".into(),
-        members: vec![GroupMember {
-            project_id: "lab".into(),
-            script_id: "api".into(),
-        }],
-    }];
+    config.groups = vec![group_all(&["api"])];
 
     call_from_page(&lab, &Arc::new(lab.state(config)), command, args);
 
