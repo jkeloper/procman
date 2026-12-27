@@ -355,7 +355,7 @@ fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<LogLineRecord
                     log::warn!("log_storage: flush failed: {e}");
                 }
                 buf.clear();
-                if let Err(e) = enforce_retention(&mut conn) {
+                if let Err(e) = enforce_retention(&mut conn, MAX_DB_BYTES) {
                     log::warn!("log_storage: retention failed: {e}");
                 }
             }
@@ -387,12 +387,12 @@ fn flush(conn: &mut Connection, batch: &[LogLineRecord]) -> Result<(), String> {
     Ok(())
 }
 
-fn enforce_retention(conn: &mut Connection) -> Result<(), String> {
-    let Some(path) = DB_PATH.get() else {
+fn enforce_retention(conn: &mut Connection, max_bytes: u64) -> Result<(), String> {
+    let Some(path) = conn.path() else {
         return Ok(());
     };
     let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if bytes <= MAX_DB_BYTES {
+    if bytes <= max_bytes {
         return Ok(());
     }
     // Delete the oldest fraction of rows. Two-step: pick the cutoff id
@@ -514,43 +514,47 @@ mod tests {
         assert!(hits[0].contains("compiled"));
     }
 
+    /// Twice as many lines as fit, as a busy dev server writes them over days.
     #[test]
-    fn retention_deletes_oldest_when_over_cap() {
-        // We can't easily make the file exceed 100 MB in a test. Instead
-        // we exercise the manual "trim N oldest" path that enforce_retention
-        // would take once it decided to act.
-        let (mut conn, _tmp) = fresh_conn();
-        let batch: Vec<LogLineRecord> = (0..100)
-            .map(|i| rec(1000 + i, "s1", i as u64, &format!("line-{i}")))
-            .collect();
-        flush(&mut conn, &batch).unwrap();
-        // Trim the oldest 10.
-        let cutoff: i64 = conn
-            .query_row(
-                "SELECT id FROM logs ORDER BY id ASC LIMIT 1 OFFSET 9",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        conn.execute("DELETE FROM logs WHERE id <= ?1", params![cutoff])
-            .unwrap();
-        let remaining: i64 = conn
-            .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(remaining, 90);
-        // FTS5 delete trigger must have fired — shadow table is in sync.
-        let fts_hits: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM logs_fts WHERE logs_fts MATCH ?1",
-                params!["line-0"],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        // "line-0" appeared in lines 0..9 (deleted) and would *also* match
-        // "line-0*" style prefixes of 10..99; FTS5 exact token match won't
-        // cross the hyphen-numeric boundary so the only tokens left are
-        // "line-10" … "line-99". Expect zero hits for "line-0".
-        assert_eq!(fts_hits, 0);
+    fn a_full_history_keeps_most_lines_and_does_not_grow() {
+        const LIMIT: u64 = 1024 * 1024;
+        const BATCH: i64 = 500;
+        let (mut conn, tmp) = fresh_conn();
+        let count = |conn: &Connection, sql: &str| -> i64 {
+            conn.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        let (mut written, mut rows, mut most, mut fewest) = (0, 0, 0, i64::MAX);
+
+        while most == rows || written < 2 * most {
+            let batch: Vec<_> = (written..written + BATCH)
+                .map(|n| {
+                    rec(
+                        n,
+                        "web",
+                        n as u64,
+                        &format!("[{n}] GET /api/items/{n} 200 in {} ms", n % 97),
+                    )
+                })
+                .collect();
+            flush(&mut conn, &batch).unwrap();
+            written += BATCH;
+            enforce_retention(&mut conn, LIMIT).unwrap();
+            rows = count(&conn, "SELECT COUNT(*) FROM logs");
+            most = most.max(rows);
+            if rows < most {
+                fewest = fewest.min(rows);
+            }
+        }
+
+        assert!(fewest * 4 >= most * 3, "{fewest} of {most} lines were left");
+        let file = std::fs::metadata(tmp.path().join("logs.db")).unwrap().len();
+        assert!(file * 4 <= LIMIT * 5, "the file grew to {file} bytes");
+        // The oldest lines went, from the search index as well.
+        let newest = written - rows..written;
+        assert_eq!(count(&conn, "SELECT MIN(ts_ms) FROM logs"), newest.start);
+        assert_eq!(count(&conn, "SELECT MAX(ts_ms) FROM logs") + 1, newest.end);
+        let found = "SELECT COUNT(*) FROM logs_fts WHERE logs_fts MATCH 'items'";
+        assert_eq!(count(&conn, found), rows);
     }
 
     #[test]
