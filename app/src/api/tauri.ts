@@ -191,7 +191,8 @@ export const api = {
   writePty: (id: string, data: string) => callRaw<null>('write_pty', { id, data }),
   resizePty: (id: string, cols: number, rows: number) =>
     callRaw<null>('resize_pty', { id, cols, rows }),
-  killPty: (id: string) => callRaw<null>('kill_pty', { id }),
+  /** `forGood`: the user wants it stopped, so it is not offered at the next launch either. */
+  killPty: (id: string, forGood: boolean) => callRaw<null>('kill_pty', { id, forGood }),
   listPtySessions: () => call('list_pty_sessions', {}, z.array(PtySessionSchema)),
   ptySnapshot: (id: string) => call('pty_snapshot', { id }, z.array(z.string())),
 

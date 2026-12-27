@@ -37,12 +37,12 @@ impl Terminal {
     }
 
     async fn stop(&self, lab: &Lab) -> Result<(), String> {
-        self.terminals.kill(&self.id, &lab.pm).await
+        self.terminals.kill(&self.id, true, &lab.pm).await
     }
 
     /// What the Restart button of the terminal view does.
     async fn restart(&self, id: &str, lab: &Lab, state: &AppState) -> Result<(), String> {
-        self.terminals.kill(&self.id, &lab.pm).await?;
+        self.terminals.kill(&self.id, false, &lab.pm).await?;
         let terminals = &self.terminals;
         let start = terminals.start_script("lab".into(), id.into(), 80, 24, state, &lab.pm);
         start.await.map(|_| ())

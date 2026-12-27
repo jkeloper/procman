@@ -44,7 +44,7 @@ pub struct PtyExitEvent {
 /// (snapshot). Process lifecycle — kill, crash classification, metrics,
 /// session-restore — is owned by `ProcessManager` via `register_pty` /
 /// `notify_pty_exit`. No `ChildKiller` is held here: kill routes through
-/// `pm.stop_for_good` so PTY and piped processes share the same
+/// `ProcessManager` so PTY and piped processes share the same
 /// killpg/grace/sweep sequence.
 struct PtySession {
     info: PtySessionInfo,
@@ -121,18 +121,26 @@ impl PtyManager {
     }
 
     /// WS9: remove the I/O session and route the actual process kill through
-    /// `ProcessManager::stop_for_good`, so a PTY stop goes through the same
+    /// `ProcessManager`, so a PTY stop goes through the same
     /// killpg → grace → SIGKILL → orphan-sweep sequence as a piped stop. The
     /// I/O session (reader/writer/buffer) is dropped here; the pm entry is
     /// torn down by `kill` (and the wait-thread's `notify_pty_exit`). No-op
-    /// when the session is already gone.
-    pub(crate) async fn kill(&self, id: &str, pm: &ProcessManager) -> Result<(), String> {
+    /// when the session is already gone. `for_good`: not to start it again.
+    pub(crate) async fn kill(
+        &self,
+        id: &str,
+        for_good: bool,
+        pm: &ProcessManager,
+    ) -> Result<(), String> {
         let Some((_, session)) = self.sessions.remove(id) else {
             return Ok(());
         };
         let script_id = session.info.script_id.clone();
         // Drop our I/O handles before killing so the reader thread sees EOF.
         drop(session);
+        if !for_good {
+            return pm.kill(&script_id).await;
+        }
         pm.stop_for_good(&script_id, SHUTDOWN_TIMEOUT_MS_DEFAULT)
             .await
     }
@@ -393,10 +401,11 @@ pub async fn resize_pty(
 #[tauri::command]
 pub async fn kill_pty(
     id: String,
+    for_good: bool,
     pty: tauri::State<'_, PtyManager>,
     pm: tauri::State<'_, ProcessManager>,
 ) -> Result<(), String> {
-    pty.kill(&id, &pm).await
+    pty.kill(&id, for_good, &pm).await
 }
 
 #[tauri::command]
