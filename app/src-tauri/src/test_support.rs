@@ -218,18 +218,30 @@ pub(crate) async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
     true
 }
 
-/// Save `changes` to a script the way `updateScript` in tauri.ts does, through Tauri's own IPC.
+/// Save `changes` to a script the way `updateScript` in tauri.ts does.
 pub(crate) fn save_in_editor(
     lab: &Lab,
     state: &Arc<AppState>,
     script_id: &str,
     changes: serde_json::Value,
 ) {
+    let args = serde_json::json!({ "projectId": "lab", "id": script_id, "patch": changes });
+    call_from_page(lab, state, "update_script", args);
+}
+
+/// Call a command the way the page does, through Tauri's own IPC.
+pub(crate) fn call_from_page(
+    lab: &Lab,
+    state: &Arc<AppState>,
+    command: &str,
+    args: serde_json::Value,
+) {
     let app = mock_builder()
         .enable_macos_default_menu(false)
         .manage(Arc::clone(state))
         .manage(lab.pm.clone())
         .invoke_handler(tauri::generate_handler![
+            crate::commands::script::create_script,
             crate::commands::script::update_script
         ])
         .build(mock_context(noop_assets()))
@@ -238,13 +250,11 @@ pub(crate) fn save_in_editor(
         .build()
         .unwrap();
     let request = tauri::webview::InvokeRequest {
-        cmd: "update_script".into(),
+        cmd: command.into(),
         callback: tauri::ipc::CallbackFn(0),
         error: tauri::ipc::CallbackFn(1),
         url: "tauri://localhost".parse().unwrap(),
-        body: tauri::ipc::InvokeBody::Json(serde_json::json!({
-            "projectId": "lab", "id": script_id, "patch": changes,
-        })),
+        body: tauri::ipc::InvokeBody::Json(args),
         headers: Default::default(),
         invoke_key: INVOKE_KEY.to_string(),
     };

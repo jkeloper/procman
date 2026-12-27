@@ -305,7 +305,7 @@ pub async fn delete_script(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{save_in_editor, Lab};
+    use crate::test_support::{call_from_page, save_in_editor, Lab};
     use serde_json::{json, Value};
 
     /// A script with every optional field set.
@@ -332,7 +332,35 @@ mod tests {
     }
 
     #[test]
+    fn a_new_script_has_everything_that_was_entered() {
+        let lab = Lab::new();
+        let state = Arc::new(lab.state(lab.config(vec![])));
+        let expected = script(&lab);
+        let args = json!({
+            "projectId": "lab",
+            "name": expected.name,
+            "command": expected.command,
+            "ports": expected.ports,
+            "autoRestart": expected.auto_restart,
+            "autoRestartPolicy": expected.auto_restart_policy,
+            "envFile": expected.env_file,
+            "dependsOn": expected.depends_on,
+            "schedule": expected.schedule,
+        });
+
+        call_from_page(&lab, &state, "create_script", args);
+
+        let created = state.config.blocking_lock().projects[0].scripts[0].clone();
+        let id = created.id.clone();
+        assert_eq!(created, Script { id, ..expected });
+    }
+
+    #[test]
     fn switching_the_schedule_off_is_saved() {
+        let off = json!({ "enabled": false, "cron": "0 2 * * *" });
+        let saved = save(json!({ "schedule": off })).schedule;
+        assert_eq!(serde_json::to_value(saved).unwrap(), off);
+
         assert_eq!(save(json!({ "schedule": null })).schedule, None);
     }
 

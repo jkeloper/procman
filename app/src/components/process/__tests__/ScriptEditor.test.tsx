@@ -121,27 +121,72 @@ describe('ScriptEditor progressive disclosure', () => {
 });
 
 describe('ScriptEditor saving', () => {
-  it('sends null for everything that was switched off or emptied', async () => {
+  const policy = { enabled: true, max_retries: 5, backoff_ms: 1000, jitter_ms: 500 };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  async function save(button = 'Save changes') {
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: button }));
+    });
+  }
+
+  it('sends what was switched off or emptied', async () => {
     await renderEditor(
       mkScript({
         env_file: '.env.local',
         schedule: { enabled: true, cron: '0 2 * * *' },
-        auto_restart_policy: { enabled: true, max_retries: 5, backoff_ms: 1000, jitter_ms: 500 },
+        auto_restart_policy: policy,
       }),
     );
 
     fireEvent.change(screen.getByDisplayValue('.env.local'), { target: { value: '' } });
     fireEvent.click(screen.getByLabelText('Schedule'));
     fireEvent.click(screen.getByLabelText(/Advanced auto-restart policy/));
-    await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: 'Save changes' }));
-    });
+    await save();
 
-    expect(api.updateScript).toHaveBeenCalledWith(
-      'p1',
-      's1',
-      expect.objectContaining({ envFile: null, schedule: null, autoRestartPolicy: null }),
+    expect(api.updateScript).toHaveBeenCalledWith('p1', 's1', {
+      envFile: null,
+      // Its time stays for when it is switched on again.
+      schedule: { enabled: false, cron: '0 2 * * *' },
+      autoRestartPolicy: null,
+    });
+  });
+
+  // config.yaml may have been edited elsewhere while the list on screen stayed the same.
+  it('does not send what was not touched here', async () => {
+    await renderEditor(
+      mkScript({
+        ports: [{ name: 'web', number: 3000, bind: '127.0.0.1', optional: false, note: null }],
+        depends_on: ['db'],
+        env_file: '.env.local',
+        schedule: { enabled: false, cron: '0 2 * * *' },
+        auto_restart_policy: policy,
+      }),
     );
+
+    fireEvent.change(screen.getByDisplayValue('dev'), { target: { value: 'web' } });
+    await save();
+
+    expect(api.updateScript).toHaveBeenCalledWith('p1', 's1', { name: 'web' });
+  });
+
+  // With a second call for the policy, a refused number left a half finished script behind.
+  it('creates a script with a restart policy in one go', async () => {
+    await renderEditor(null);
+    fireEvent.change(screen.getByPlaceholderText('Script name'), { target: { value: 'dev' } });
+    fireEvent.change(screen.getByPlaceholderText(/pnpm dev/), { target: { value: 'pnpm dev' } });
+    fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
+    fireEvent.click(screen.getByLabelText(/Advanced auto-restart policy/));
+
+    await save('Create script');
+
+    expect(api.createScript).toHaveBeenCalledWith(
+      'p1', 'dev', 'pnpm dev', false, null, [], [], null, policy,
+    );
+    expect(api.updateScript).not.toHaveBeenCalled();
   });
 });
 

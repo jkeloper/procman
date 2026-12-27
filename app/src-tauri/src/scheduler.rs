@@ -340,6 +340,8 @@ fn local_time_parts(_timestamp: i64) -> Option<TimeParts> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::Lab;
+    use crate::types::ScheduleSpec;
 
     fn at(minute: u32, hour: u32, day_of_month: u32, month: u32, day_of_week: u32) -> TimeParts {
         TimeParts {
@@ -349,6 +351,24 @@ mod tests {
             month,
             day_of_week,
         }
+    }
+
+    #[tokio::test]
+    async fn a_schedule_that_is_switched_off_does_not_start_anything() {
+        let lab = Lab::new();
+        let scheduled = |id: &str, enabled| Script {
+            schedule: Some(ScheduleSpec {
+                enabled,
+                cron: "* * * * *".into(),
+            }),
+            ..lab.script(id, "true")
+        };
+        let state = lab.state(lab.config(vec![scheduled("on", true), scheduled("off", false)]));
+
+        let due = scheduled_scripts(&state).await;
+
+        let due: Vec<_> = due.iter().map(|due| due.script.id.as_str()).collect();
+        assert_eq!(due, ["on"]);
     }
 
     #[test]
