@@ -155,19 +155,22 @@ async fn stopping_a_script_leaves_a_server_running_that_the_user_started_in_its_
     }
 }
 
-/// `overmind start` and `tmux new -d 'pnpm dev'` do that.
+/// `overmind start` and `tmux new -d 'pnpm dev'` give it a terminal. There, Turborepo starts it
+/// without the variable, and nginx overwrites the variable.
 #[tokio::test]
-async fn stopping_a_script_ends_a_server_it_started_in_a_terminal_of_its_own() {
-    let lab = Lab::new();
-    let extra = "STAND_IN_BEHIND='daemon terminal'";
-    let tmux = server_command(&lab.report("pane"), extra);
-    let web = lab.script("web", &format!("{tmux}; sleep 30"));
-    lab.pm.spawn(&web, lab.cwd()).await.unwrap();
-    let pane = lab.server("pane").await;
+async fn stopping_a_script_ends_a_server_that_a_daemon_runs_for_it() {
+    for behind in ["terminal", "terminal runner", "terminal titled"] {
+        let lab = Lab::new();
+        let extra = format!("STAND_IN_BEHIND='daemon {behind}'");
+        let tmux = server_command(&lab.report("pane"), &extra);
+        let web = lab.script("web", &format!("{tmux}; sleep 30"));
+        lab.pm.spawn(&web, lab.cwd()).await.unwrap();
+        let pane = lab.server("pane").await;
 
-    lab.pm.kill("web").await.unwrap();
+        lab.pm.kill("web").await.unwrap();
 
-    assert!(pane.goes_down().await, "the script started this server");
+        assert!(pane.goes_down().await, "{behind}: the script started it");
+    }
 }
 
 /// The start-up clean-up looks at declared ports only, so it may have missed this one.

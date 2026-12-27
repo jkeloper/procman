@@ -329,24 +329,23 @@ fn stand_in_server() {
     let mut inner = stand_in("stand_in_server");
     inner.env("STAND_IN_BEHIND", rest);
     match layer {
-        // A session of its own. A Gradle daemon is adopted by launchd then, but Playwright waits
-        // for the server it starts.
-        "daemon" | "detached" => {
+        // All of these start the rest in a session of its own. A Gradle daemon is adopted by
+        // launchd then, but Playwright waits for the server it starts. So does Turborepo, which
+        // passes on only the variables it knows.
+        "daemon" | "detached" | "runner" => {
             unsafe {
                 inner.pre_exec(|| match libc::setsid() {
                     -1 => Err(std::io::Error::last_os_error()),
                     _ => Ok(()),
                 });
             }
+            if layer == "runner" {
+                inner.env_remove("PROCMAN_STARTED_BY");
+            }
             let mut inner = inner.spawn().unwrap();
-            if layer == "detached" {
+            if layer != "daemon" {
                 inner.wait().unwrap();
             }
-        }
-        // A task runner that passes on only the variables it knows.
-        "runner" => {
-            inner.env_remove("PROCMAN_STARTED_BY").process_group(0);
-            inner.spawn().unwrap().wait().unwrap();
         }
         // An editor, tmux or overmind: a terminal that has the environment of its opener.
         "terminal" => {
@@ -365,12 +364,29 @@ fn stand_in_server() {
         "typed" => {
             inner.process_group(0).spawn().unwrap().wait().unwrap();
         }
+        // nginx, PostgreSQL and Redis write their title over their environment.
+        "titled" => {
+            std::env::vars_os().for_each(|(name, _)| overwrite(&name));
+            serve(&report)
+        }
         _ => serve(&report),
+    }
+}
+
+/// Clear a variable where the process got it from its parent, which is where others read it.
+fn overwrite(name: &std::ffi::OsStr) {
+    let name = std::ffi::CString::new(name.as_encoded_bytes()).unwrap();
+    unsafe {
+        let value = libc::getenv(name.as_ptr());
+        let start = value.sub(name.count_bytes() + 1);
+        libc::memset(start.cast(), 0, libc::strlen(start));
     }
 }
 
 #[allow(clippy::zombie_processes)] // the other server ends together with this one
 fn serve(report: &Path) {
+    // Like many servers, it has a child that has ended and that it has not asked for yet.
+    Command::new("/usr/bin/true").spawn().unwrap();
     // A Gradle daemon runs the servers of other scripts, too, and those that the user starts by
     // hand, each with the environment of whoever asked for it.
     if let Ok(id) = std::env::var("STAND_IN_ALSO_FOR") {
