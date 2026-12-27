@@ -758,6 +758,11 @@ impl ProcessManager {
     /// The same because the user wants the script stopped: it is not offered at
     /// the next launch either.
     pub async fn stop_for_good(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
+        let status = self.procs.get(id).map(|run| run.status);
+        if status == Some(RuntimeStatus::Crashed) {
+            // It has given up. Its log is still of use; Dismiss drops it.
+            return Ok(());
+        }
         // Now, because procman may quit, or the phone that asks for it hang up,
         // before the stop is over.
         self.runtime_store.mark_running(id, false).await;
