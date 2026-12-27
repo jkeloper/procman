@@ -470,13 +470,7 @@ async fn stopping_a_script_ends_its_daemon_even_if_that_ignores_the_signal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn quitting_does_not_cut_short_a_stop_that_is_under_way() {
     let lab = Lab::new();
-    let extra = "STAND_IN_BEHIND=daemon STAND_IN_CLEANS_UP=1";
-    let daemon = server_command(&lab.report("db"), extra);
-    let program = runs_until_stopped("db", "sleep 0.5 && touch program-cleaned-up");
-    let script = lab.script("db", &format!("{daemon}; {program}"));
-    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
-    lab.server("db").await;
-    assert!(wait_until(|| lab.has("db.ready")).await);
+    let script = start_with_a_daemon_that_cleans_up(&lab).await;
     let mut config = lab.config(vec![script]);
     config.settings.shutdown_timeout_ms = 5000;
     let state = lab.state(config);
@@ -487,8 +481,37 @@ async fn quitting_does_not_cut_short_a_stop_that_is_under_way() {
     stop_all_scripts(&state, &lab.pm).await;
 
     stop.await.unwrap().unwrap();
-    let finished = ["program-cleaned-up", "cleaned-up"].map(|file| lab.has(file));
-    assert_eq!(finished, [true, true], "told twice");
+    assert_eq!(cleaned_up(&lab), [true, true], "told twice");
+}
+
+/// A stop from another device breaks off when its connection does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stop_after_one_that_broke_off_tells_what_was_not_told_yet() {
+    let lab = Lab::new();
+    start_with_a_daemon_that_cleans_up(&lab).await;
+    let stop = || lab.pm.kill_with_timeout("db", 5000);
+
+    let before_the_daemon_was_told = wait_until(|| lab.has("db.stopping"));
+    tokio::select! { _ = stop() => {}, _ = before_the_daemon_was_told => {} }
+    stop().await.unwrap();
+
+    assert_eq!(cleaned_up(&lab), [true, true], "told twice, or not at all");
+}
+
+/// The script and its daemon each need a moment to finish once they are told to stop.
+async fn start_with_a_daemon_that_cleans_up(lab: &Lab) -> Script {
+    let extra = "STAND_IN_BEHIND=daemon STAND_IN_CLEANS_UP=1";
+    let daemon = server_command(&lab.report("db"), extra);
+    let program = runs_until_stopped("db", "sleep 0.5 && touch program-cleaned-up");
+    let script = lab.script("db", &format!("{daemon}; {program}"));
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    lab.server("db").await;
+    assert!(wait_until(|| lab.has("db.ready")).await);
+    script
+}
+
+fn cleaned_up(lab: &Lab) -> [bool; 2] {
+    ["program-cleaned-up", "cleaned-up"].map(|file| lab.has(file))
 }
 
 /// Refusing the start must not cut the stop short.
