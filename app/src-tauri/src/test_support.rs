@@ -360,9 +360,12 @@ fn stand_in_server() {
             inner.env_remove("PROCMAN_STARTED_BY");
             inner.spawn().unwrap().wait().unwrap();
         }
-        // An editor, tmux or overmind: a terminal that has the environment of its opener.
+        // An editor, tmux or overmind: a terminal that has the environment of its opener. tmux
+        // ignores these signals. It resets SIGTSTP for what it runs, but not the other two.
         "terminal" => {
             let _requests = socket_file();
+            let ignore = |signal| unsafe { libc::signal(signal, libc::SIG_IGN) };
+            [libc::SIGTTIN, libc::SIGTTOU].map(ignore);
             let pty = portable_pty::native_pty_system();
             let pty = pty.openpty(portable_pty::PtySize::default()).unwrap();
             let mut command = portable_pty::CommandBuilder::new(inner.get_program());
@@ -372,7 +375,9 @@ fn stand_in_server() {
             // While its output is not read, macOS does not let a program in a terminal end.
             let mut output = pty.master.try_clone_reader().unwrap();
             std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
-            pty.slave.spawn_command(command).unwrap().wait().unwrap();
+            let mut inner = pty.slave.spawn_command(command).unwrap();
+            ignore(libc::SIGTSTP);
+            inner.wait().unwrap();
         }
         // The environment of Apple's shell is hidden, but this argument looks like a part of it.
         "shell" => {
