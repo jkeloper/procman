@@ -329,15 +329,19 @@ fn stand_in_server() {
     let mut inner = stand_in("stand_in_server");
     inner.env("STAND_IN_BEHIND", rest);
     match layer {
-        // What a Gradle daemon does: a session of its own, adopted by launchd.
-        "daemon" => {
+        // A session of its own. A Gradle daemon is adopted by launchd then, but Playwright waits
+        // for the server it starts.
+        "daemon" | "detached" => {
             unsafe {
                 inner.pre_exec(|| match libc::setsid() {
                     -1 => Err(std::io::Error::last_os_error()),
                     _ => Ok(()),
                 });
             }
-            inner.spawn().unwrap();
+            let mut inner = inner.spawn().unwrap();
+            if layer == "detached" {
+                inner.wait().unwrap();
+            }
         }
         // A task runner that passes on only the variables it knows.
         "runner" => {
@@ -365,21 +369,23 @@ fn stand_in_server() {
     }
 }
 
-#[allow(clippy::zombie_processes)] // the other script's server ends together with this one
+#[allow(clippy::zombie_processes)] // the other server ends together with this one
 fn serve(report: &Path) {
-    // A Gradle daemon runs the servers of other scripts, too, each with that script's environment.
+    // A Gradle daemon runs the servers of other scripts, too, and those that the user starts by
+    // hand, each with the environment of whoever asked for it.
     if let Ok(id) = std::env::var("STAND_IN_ALSO_FOR") {
         let note = std::env::var("PROCMAN_STARTED_BY").unwrap();
         let (procman, _) = note.rsplit_once(':').unwrap();
-        stand_in("stand_in_server")
-            .env_remove("STAND_IN_ALSO_FOR")
-            .env(
-                "STAND_IN_REPORT",
-                report.with_file_name(format!("{id}.report")),
-            )
-            .env("PROCMAN_STARTED_BY", format!("{procman}:{id}"))
-            .spawn()
-            .unwrap();
+        let mut other = stand_in("stand_in_server");
+        other.env_remove("STAND_IN_ALSO_FOR").env(
+            "STAND_IN_REPORT",
+            report.with_file_name(format!("{id}.report")),
+        );
+        match id.as_str() {
+            "by-hand" => other.env_remove("PROCMAN_STARTED_BY"),
+            _ => other.env("PROCMAN_STARTED_BY", format!("{procman}:{id}")),
+        };
+        other.spawn().unwrap();
     }
     if std::env::var_os("STAND_IN_CLEANS_UP").is_some() {
         let cleaned_up = report.with_file_name("cleaned-up");
