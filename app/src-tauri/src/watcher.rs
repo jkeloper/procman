@@ -3,21 +3,22 @@
 // LEARN (background file watching):
 //   - `notify` crate provides a cross-platform FS event source. The
 //     recommended watcher on macOS is FSEvents via `RecommendedWatcher`.
-//   - Events fire on write/create/remove. We debounce them manually with a
-//     short cooldown (200ms) because editors often emit rename+create when
-//     saving (vim, etc.).
+//   - Events fire on write/create/remove. We read the file once it was left
+//     alone for 200ms, because editors and sync tools replace it in several
+//     steps (rename+create, etc.), and in between it is missing or half written.
 //   - We run the watcher on a dedicated OS thread since notify's callback
 //     interface is sync.
 
 use crate::config_store::ConfigStore;
 use crate::state::AppState;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::sync::mpsc::channel;
+use std::path::Path;
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-const DEBOUNCE_MS: u64 = 200;
+const DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Take over what other programs write to the config file, and call `changed` each time. The watch
 /// is on when this returns.
@@ -51,37 +52,7 @@ pub fn spawn_config_watcher(state: Arc<AppState>, changed: impl Fn() + Send + 's
 
     thread::spawn(move || {
         let _watcher = watcher; // dropping it ends the watch
-        let mut last_handled = Instant::now() - Duration::from_secs(3600);
-        for res in rx {
-            let Ok(event) = res else { continue };
-            // Filter to our specific file and relevant event kinds.
-            let is_ours = event.paths.iter().any(|p| p == &config_path);
-            if !is_ours {
-                continue;
-            }
-            let interesting = matches!(
-                event.kind,
-                EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
-            );
-            if !interesting {
-                continue;
-            }
-            // Debounce
-            if last_handled.elapsed() < Duration::from_millis(DEBOUNCE_MS) {
-                continue;
-            }
-            last_handled = Instant::now();
-
-            // H5: Skip events produced by our own atomic write. macOS
-            // FSEvents sometimes delivers a Create+Modify+Rename storm
-            // after persist(); the suppression window (2s) is generous
-            // enough to absorb that without swallowing user edits (an
-            // external editor save lands well after the window closes).
-            if crate::config_store::watcher_should_suppress() {
-                log::debug!("watcher: self-write suppressed");
-                continue;
-            }
-
+        while wait_for_change(&rx, &config_path) {
             // Acquire the lock FIRST, then load. If we read disk before
             // locking, a concurrent createScript on the tokio side could
             // write a newer version while we're sitting on a stale read,
@@ -91,21 +62,49 @@ pub fn spawn_config_watcher(state: Arc<AppState>, changed: impl Fn() + Send + 's
             // we read, and the read always reflects the current truth.
             let mut guard = state.config.blocking_lock();
             match ConfigStore::load(&config_path) {
+                // Our own save, or no actual change — skip the callback so we
+                // don't bombard the UI with redundant reload events.
+                Ok(cfg) if *guard == cfg => {}
                 Ok(cfg) => {
-                    if *guard == cfg {
-                        // No actual change — skip the emit so we don't
-                        // bombard the UI with redundant reload events.
-                        continue;
-                    }
                     *guard = cfg;
                     drop(guard);
                     log::info!("config reloaded from disk");
                     changed();
                 }
+                // Missing or broken: keep what we have. The next change is
+                // read again.
                 Err(e) => log::warn!("reload failed: {e}"),
             }
         }
     });
+}
+
+/// Wait until the config file changed and was then left alone for a moment.
+/// False when the watch has ended.
+fn wait_for_change(events: &Receiver<notify::Result<Event>>, config_path: &Path) -> bool {
+    let mut quiet_at: Option<Instant> = None;
+    loop {
+        let event = match quiet_at {
+            None => events.recv().map_err(RecvTimeoutError::from),
+            Some(at) => events.recv_timeout(at.saturating_duration_since(Instant::now())),
+        };
+        match event {
+            Ok(Ok(event)) if is_change(&event, config_path) => {
+                quiet_at = Some(Instant::now() + DEBOUNCE);
+            }
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => return true,
+            Err(RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
+fn is_change(event: &Event, config_path: &Path) -> bool {
+    event.paths.iter().any(|p| p == config_path)
+        && matches!(
+            event.kind,
+            EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+        )
 }
 
 #[cfg(test)]
@@ -113,11 +112,12 @@ mod tests {
     use super::*;
     use crate::test_support::{wait_until, Lab};
     use crate::types::AppConfig;
+    use notify::event::{CreateKind, ModifyKind, RemoveKind};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::sync::Mutex;
 
-    const LONGER_THAN_THE_DEBOUNCE: Duration = Duration::from_millis(3 * DEBOUNCE_MS);
+    const LONGER_THAN_THE_DEBOUNCE: Duration = DEBOUNCE.saturating_mul(3);
 
     /// A config file with the project "shop", which procman has read and watches.
     struct Watched {
@@ -197,7 +197,7 @@ mod tests {
         let watched = Watched::new();
 
         watched.remove();
-        tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS / 2)).await;
+        tokio::time::sleep(DEBOUNCE / 2).await;
         watched.write("blog");
 
         wait_until(|| watched.reported() == [["blog"]]).await;
@@ -224,5 +224,35 @@ mod tests {
         watched.write("blog");
         wait_until(|| watched.reported() == [["blog"]]).await;
         assert_eq!(watched.reported(), [["blog"]]);
+    }
+
+    /// The log database is in the same folder and can change all the time.
+    #[tokio::test]
+    async fn other_files_do_not_hold_up_an_edit() {
+        let watched = Watched::new();
+        let log = watched.state.config_path.with_file_name("logs.db");
+
+        watched.write("blog");
+        let read = wait_until(|| {
+            fs::write(&log, "a line").unwrap();
+            watched.reported() == [["blog"]]
+        });
+        assert!(read.await, "{:?}", watched.reported());
+    }
+
+    #[test]
+    fn a_file_that_is_still_being_written_is_not_read_yet() {
+        let file = Path::new("/procman/config.yaml");
+        let (tx, rx) = channel();
+        for step in [
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Create(CreateKind::File),
+            EventKind::Modify(ModifyKind::Any),
+        ] {
+            tx.send(Ok(Event::new(step).add_path(file.into()))).unwrap();
+        }
+
+        assert!(wait_for_change(&rx, file));
+        assert!(rx.try_recv().is_err(), "it was read before the last step");
     }
 }

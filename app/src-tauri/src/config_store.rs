@@ -12,38 +12,9 @@
 
 use crate::types::{AppConfig, AutoRestartPolicy, PortSpec};
 use std::fs;
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 use thiserror::Error;
-
-/// H5: Guard against FS-watcher re-entry after our own atomic write.
-/// macOS FSEvents sometimes delivers multiple events (Create + Modify +
-/// Rename) for a single rename(), spread over >200ms. We set this to
-/// `now + SUPPRESS_MS` whenever `save()` lands, and the watcher thread
-/// skips reload while the guard hasn't expired. Stored as unix-millis
-/// so a plain AtomicU64 is sufficient — no Mutex contention.
-static SUPPRESS_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
-const SUPPRESS_MS: u64 = 2_000;
-
-fn now_unix_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
-}
-
-/// True while the watcher should ignore FS events for our config file
-/// (we just wrote it). Called from the watcher thread.
-pub fn watcher_should_suppress() -> bool {
-    now_unix_ms() < SUPPRESS_UNTIL_MS.load(Ordering::Relaxed)
-}
-
-/// Arm the suppression window. Called from `ConfigStore::save()`.
-fn arm_watcher_suppress() {
-    SUPPRESS_UNTIL_MS.store(now_unix_ms() + SUPPRESS_MS, Ordering::Relaxed);
-}
 
 #[derive(Debug, Error)]
 pub enum ConfigError {
@@ -64,12 +35,9 @@ pub fn default_config_path() -> Result<PathBuf, ConfigError> {
 pub struct ConfigStore;
 
 impl ConfigStore {
-    /// Load config from `path`. If the file doesn't exist, returns
-    /// `AppConfig::default()` without creating anything on disk.
+    /// Load config from `path`. A missing file is an error: only at startup
+    /// does it mean a first run.
     pub fn load(path: &Path) -> Result<AppConfig, ConfigError> {
-        if !path.exists() {
-            return Ok(AppConfig::default());
-        }
         let bytes = fs::read(path)?;
         // WS7-2: `Script.expected_port` was removed from the struct, but
         // pre-v4 config.yaml files still carry it as a top-level scalar with
@@ -82,17 +50,21 @@ impl ConfigStore {
         let mut cfg: AppConfig = serde_yaml::from_value(value)?;
         // E5: Schema migration — bump version + apply changes
         cfg = Self::migrate(cfg);
-        // H3: ensure the on-disk file is 0600 (one-shot chmod on load).
+        // H3: ensure the on-disk file is 0600. Only when it is not, because the
+        // watcher sees a chmod as a change and would load the file again.
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            if fs::metadata(path)?.permissions().mode() & 0o777 != 0o600 {
+                let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+            }
         }
         Ok(cfg)
     }
 
     /// Startup-only loader. Unlike `load` (whose `Err` contract the FS watcher
-    /// relies on to keep the good in-memory config on a transient bad edit), a
+    /// relies on to keep the good in-memory config on a transient bad edit or
+    /// while the file is missing), a missing file means a first run here, and a
     /// corrupt config must NOT brick the app at launch. On a YAML parse error,
     /// quarantine the bad file aside (`config.yaml.corrupt-<ts>`) and start
     /// from defaults so procman still opens and the user can recover. Genuinely
@@ -101,6 +73,7 @@ impl ConfigStore {
     pub fn load_or_recover(path: &Path) -> Result<AppConfig, ConfigError> {
         match Self::load(path) {
             Ok(cfg) => Ok(cfg),
+            Err(ConfigError::Io(e)) if e.kind() == ErrorKind::NotFound => Ok(AppConfig::default()),
             Err(e @ ConfigError::Yaml(_)) => {
                 log::error!(
                     "config.yaml is corrupt ({e}); quarantining and starting with defaults"
@@ -260,10 +233,6 @@ impl ConfigStore {
 
     /// Atomically write config to `path`. Creates parent directories if needed.
     pub fn save(cfg: &AppConfig, path: &Path) -> Result<(), ConfigError> {
-        // H5: Arm the watcher-suppression guard BEFORE touching disk so
-        // the event callback can't race us. We re-arm again after persist
-        // (FSEvents may deliver the event up to ~1s after rename).
-        arm_watcher_suppress();
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -290,9 +259,6 @@ impl ConfigStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
         }
-        // Re-arm: FSEvents can surface the rename event a second or two
-        // after persist() returns, so extend the window one more time.
-        arm_watcher_suppress();
         Ok(())
     }
 }
@@ -359,11 +325,12 @@ mod tests {
     }
 
     #[test]
-    fn load_missing_returns_default() {
+    fn a_missing_file_means_a_first_run_only_at_startup() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nonexistent.yaml");
-        let cfg = ConfigStore::load(&path).unwrap();
+        let cfg = ConfigStore::load_or_recover(&path).unwrap();
         assert_eq!(cfg, AppConfig::default());
+        assert!(ConfigStore::load(&path).is_err());
     }
 
     #[test]
@@ -716,21 +683,6 @@ projects:
             fs::metadata(&path).unwrap().permissions().mode() & 0o777,
             0o600
         );
-    }
-
-    #[test]
-    fn save_arms_watcher_suppression_window() {
-        // H5: after save(), watcher_should_suppress() must be true for
-        // roughly SUPPRESS_MS. We don't assert the exact deadline to
-        // keep the test timing-robust, only that save flips it on and
-        // that no-save leaves it off.
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("config.yaml");
-        // Reset explicitly: previous tests may have armed the static.
-        SUPPRESS_UNTIL_MS.store(0, Ordering::Relaxed);
-        assert!(!watcher_should_suppress());
-        ConfigStore::save(&AppConfig::default(), &path).unwrap();
-        assert!(watcher_should_suppress());
     }
 
     #[test]
