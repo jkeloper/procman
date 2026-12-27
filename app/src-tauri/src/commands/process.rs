@@ -52,6 +52,7 @@ pub async fn spawn_process(
     // S4: wait for dependencies to be reachable before spawning.
     if !script.depends_on.is_empty() {
         wait_for_dependencies(&state, &pm, &script.depends_on).await?;
+        return pm.spawn_unless_live(&script, Some(cwd)).await;
     }
     pm.spawn(&script, Some(cwd)).await
 }

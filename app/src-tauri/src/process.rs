@@ -321,6 +321,30 @@ impl ProcessManager {
 
     pub async fn spawn(&self, script: &Script, cwd: Option<String>) -> Result<u32, String> {
         let claim = self.try_claim_start(&script.id)?;
+        self.spawn_claimed(claim, script, cwd).await
+    }
+
+    /// For a start that has waited for other scripts. This one may have been
+    /// started again meanwhile, because it looked idle, and that run stays.
+    pub async fn spawn_unless_live(
+        &self,
+        script: &Script,
+        cwd: Option<String>,
+    ) -> Result<u32, String> {
+        let claim = self.claim_start(&script.id).await;
+        let run = self.procs.get(&script.id).map(|run| (run.status, run.pid));
+        if let Some((RuntimeStatus::Running, pid)) = run {
+            return Ok(pid);
+        }
+        self.spawn_claimed(claim, script, cwd).await
+    }
+
+    async fn spawn_claimed(
+        &self,
+        claim: Claim,
+        script: &Script,
+        cwd: Option<String>,
+    ) -> Result<u32, String> {
         let script = Arc::new(Mutex::new(script.clone()));
         self.clone()
             .spawn_inner(claim, script, cwd, Arc::default(), None)
@@ -1854,6 +1878,22 @@ mod tests {
         assert!(restart.await.is_err());
         assert!(lab.pm.is_live("api"), "the run started by hand was ended");
         assert_eq!(lab.pm.script_id_by_pid(by_hand).as_deref(), Some("api"));
+    }
+
+    /// Both have waited for the same script, and it is ready now.
+    #[tokio::test]
+    async fn a_start_that_waited_keeps_the_run_that_started_just_before() {
+        let lab = crate::test_support::Lab::new();
+        let script = lab.script("api", "sleep 30");
+        let claim = lab.pm.claim_start("api").await;
+        let (pm, its_script, cwd) = (lab.pm.clone(), script.clone(), lab.cwd());
+        let second = tokio::spawn(async move { pm.spawn_unless_live(&its_script, cwd).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let first = lab.pm.spawn_claimed(claim, &script, lab.cwd()).await;
+
+        assert!(first.is_ok());
+        assert_eq!(second.await.unwrap(), first);
     }
 
     /// Nobody else knows about it, and not every program ends when its terminal hangs up.

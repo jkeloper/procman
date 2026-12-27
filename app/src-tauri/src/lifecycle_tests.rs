@@ -1321,6 +1321,26 @@ async fn a_script_that_is_started_again_while_it_waits_for_another_one_starts_on
     assert_eq!(first.await.unwrap(), second.await.unwrap(), "the same run");
 }
 
+#[tokio::test]
+async fn a_crashed_script_that_needs_another_one_can_be_started_again() {
+    let lab = Lab::new();
+    let db = lab.script("db", "sleep 30");
+    let mut api = crashes(&lab, 1);
+    api.auto_restart_policy = None;
+    api.depends_on = vec![db.id.clone()];
+    for script in [&db, &api] {
+        lab.pm.spawn(script, lab.cwd()).await.unwrap();
+    }
+    assert!(wait_until(|| lab.pm.has_given_up("api")).await);
+
+    let state = Arc::new(lab.state(lab.config(vec![db, api])));
+    let api = json!({ "projectId": "lab", "scriptId": "api" });
+    call_from_page(&lab, &state, "spawn_process", api);
+
+    assert!(wait_until(|| starts(&lab) == 2).await);
+    assert!(lab.pm.is_live("api"));
+}
+
 /// For example by a double click. The second one waits, and then finds the first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_terminal_that_is_opened_twice_at_once_is_one_terminal() {
