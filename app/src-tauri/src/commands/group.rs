@@ -271,14 +271,14 @@ pub async fn stop_group(
     // Stop in reverse launch order so dependency-style groups unwind cleanly.
     members.reverse();
     // WS5: user-explicit group stop — drop each member from the
-    // session-restore set (kill() leaves last_running untouched on purpose).
-    // First, because procman may quit before the last one is stopped.
+    // session-restore set. All at once, because procman may quit before the
+    // last one is stopped.
     for (_, script_id) in &members {
         runtime.mark_running(script_id, false).await;
     }
     let mut out = Vec::with_capacity(members.len());
     for (project_id, script_id) in members {
-        let result = pm.kill_with_timeout(&script_id, timeout_ms).await;
+        let result = pm.stop_for_good(&script_id, timeout_ms).await;
         out.push(match result {
             Ok(()) => GroupStopResult {
                 project_id,

@@ -638,7 +638,7 @@ impl ProcessManager {
             // WS5: a clean self-termination (the script exited 0 on its own,
             // not via a user kill) should drop out of the session-restore set
             // — it finished its job. Crashes are retained (they're restore
-            // candidates), and user-kills are handled by the stop commands.
+            // candidates), and user-kills are handled by `stop_for_good`.
             // A restart routes through `kill()` which sets `user_killed`, so
             // those exits classify as `Stopped` WITH `user_killed=true` and do
             // NOT hit this branch — the restore set is preserved across
@@ -753,6 +753,15 @@ impl ProcessManager {
         let (pm, id) = (self.clone(), id.to_string());
         let stop = tokio::spawn(async move { pm.stop(&id, timeout_ms).await });
         stop.await.map_err(|e| format!("stop: {e}"))?
+    }
+
+    /// The same because the user wants the script stopped: it is not offered at
+    /// the next launch either.
+    pub async fn stop_for_good(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
+        // Now, because procman may quit, or the phone that asks for it hang up,
+        // before the stop is over.
+        self.runtime_store.mark_running(id, false).await;
+        self.kill_with_timeout(id, timeout_ms).await
     }
 
     async fn stop(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
@@ -1258,10 +1267,10 @@ impl ProcessManager {
         // Kill dependents first (only those running or about to restart).
         for dep_id in dependents {
             if self.procs.contains_key(dep_id) || self.restarts.contains_key(dep_id) {
-                let _ = self.kill_with_timeout(dep_id, timeout_ms).await;
+                let _ = self.stop_for_good(dep_id, timeout_ms).await;
             }
         }
-        self.kill_with_timeout(id, timeout_ms).await
+        self.stop_for_good(id, timeout_ms).await
     }
 
     /// Phase B Worker L: start a single global task that samples CPU/RSS

@@ -151,14 +151,9 @@ pub async fn kill_process(
     script_id: String,
     state: tauri::State<'_, Arc<AppState>>,
     pm: tauri::State<'_, ProcessManager>,
-    runtime: tauri::State<'_, Arc<crate::runtime_state::RuntimeStore>>,
 ) -> Result<(), String> {
     let timeout_ms = shutdown_timeout_ms(&state).await;
-    // WS5: user-explicit stop — drop it from the session-restore set (kill()
-    // itself never touches last_running so restart / shutdown paths stay
-    // intact). First, because procman may quit before the kill completes.
-    runtime.mark_running(&script_id, false).await;
-    pm.kill_with_timeout(&script_id, timeout_ms).await
+    pm.stop_for_good(&script_id, timeout_ms).await
 }
 
 /// v3 고도화 6: Graceful stop. Resolves all scripts that declare
@@ -178,8 +173,8 @@ pub async fn stop_script_graceful(
     let dependents = resolve_dependents(&state, &script_id).await?;
     let timeout_ms = shutdown_timeout_ms(&state).await;
     // WS5: this stop also tears down the dependent chain — drop every script
-    // it stops from the session-restore set (user-explicit stop). First, see
-    // `kill_process`.
+    // it stops from the session-restore set (user-explicit stop). All at once,
+    // because procman may quit before the last one is stopped.
     for dep_id in &dependents {
         runtime.mark_running(dep_id, false).await;
     }
