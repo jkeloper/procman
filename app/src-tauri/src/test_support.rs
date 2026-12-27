@@ -7,6 +7,7 @@
 use crate::events::UiEvents;
 use crate::process::{ProcessManager, RuntimeStatus};
 use crate::runtime_state::RuntimeStore;
+use crate::state::AppState;
 use crate::types::{AppConfig, PortSpec, Project, Script};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
@@ -98,6 +99,17 @@ impl Lab {
             }],
             ..AppConfig::default()
         }
+    }
+
+    pub(crate) fn state(&self, config: AppConfig) -> AppState {
+        AppState {
+            config_path: self.dir.path().join("config.yaml"),
+            config: tokio::sync::Mutex::new(config),
+        }
+    }
+
+    pub(crate) fn has(&self, file: &str) -> bool {
+        self.dir.path().join(file).exists()
     }
 
     /// Start a script that runs a server, and wait until the server listens.

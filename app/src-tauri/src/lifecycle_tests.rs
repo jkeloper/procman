@@ -1,7 +1,10 @@
 // What starting, stopping and restarting scripts does to real processes.
 
+use crate::commands::pty::PtyManager;
+use crate::events::UiEvents;
 use crate::free_orphaned_ports;
-use crate::test_support::{port, server_command, Lab};
+use crate::quit::stop_all_scripts;
+use crate::test_support::{port, server_command, wait_until, Lab};
 
 // ---- Only what procman started may be ended -------------------------------------------------
 
@@ -139,4 +142,69 @@ async fn starting_procman_leaves_what_came_from_a_different_script_running() {
         server.stays_up().await,
         "it is not a leftover of this script"
     );
+}
+
+// ---- Quitting -------------------------------------------------------------------------------
+
+/// Runs until it is told to stop, then runs `clean_up`. `<id>.ready` and `<id>.stopping` are
+/// files that show how far it is.
+fn runs_until_stopped(id: &str, clean_up: &str) -> String {
+    format!(
+        "trap 'touch {id}.stopping; {clean_up}; exit 0' TERM; touch {id}.ready; \
+         while true; do sleep 0.05; done"
+    )
+}
+
+/// Longer than the default stop time, shorter than the one these tests configure.
+const SLOW_CLEAN_UP: &str = "sleep 1.8; touch cleaned-up";
+
+#[tokio::test]
+async fn quitting_gives_a_script_the_configured_time_to_finish() {
+    let lab = Lab::new();
+    let script = lab.script("db", &runs_until_stopped("db", SLOW_CLEAN_UP));
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    assert!(wait_until(|| lab.has("db.ready")).await);
+    let mut config = lab.config(vec![script]);
+    config.settings.shutdown_timeout_ms = 5000;
+
+    stop_all_scripts(&lab.state(config), &lab.pm).await;
+
+    assert!(lab.has("cleaned-up"), "the script was cut off");
+}
+
+#[tokio::test]
+async fn quitting_gives_a_script_in_a_terminal_the_configured_time_to_finish() {
+    let lab = Lab::new();
+    let script = lab.script("db", &runs_until_stopped("db", SLOW_CLEAN_UP));
+    let mut config = lab.config(vec![script]);
+    config.settings.shutdown_timeout_ms = 5000;
+    let state = lab.state(config);
+    PtyManager::new(UiEvents::none())
+        .start_script("lab".into(), "db".into(), 80, 24, &state, &lab.pm)
+        .await
+        .unwrap();
+    assert!(wait_until(|| lab.has("db.ready")).await);
+
+    stop_all_scripts(&state, &lab.pm).await;
+
+    assert!(lab.has("cleaned-up"), "the script was cut off");
+}
+
+/// One after the other would add up the stop times and hold up a log-out.
+#[tokio::test]
+async fn quitting_stops_all_scripts_at_the_same_time() {
+    let lab = Lab::new();
+    // Each one finishes only after the other one was told to stop, too.
+    let wait_for =
+        |id: &str| format!("until [ -e {id}.stopping ]; do sleep 0.05; done; touch both");
+    let web = lab.script("web", &runs_until_stopped("web", &wait_for("api")));
+    let api = lab.script("api", &runs_until_stopped("api", &wait_for("web")));
+    for script in [&web, &api] {
+        lab.pm.spawn(script, lab.cwd()).await.unwrap();
+    }
+    assert!(wait_until(|| lab.has("web.ready") && lab.has("api.ready")).await);
+
+    stop_all_scripts(&lab.state(lab.config(vec![web, api])), &lab.pm).await;
+
+    assert!(lab.has("both"), "one was cut off before the other was told");
 }

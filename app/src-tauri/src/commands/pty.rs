@@ -162,7 +162,7 @@ impl PtyManager {
         }
     }
 
-    async fn start_script(
+    pub(crate) async fn start_script(
         &self,
         project_id: String,
         script_id: String,
