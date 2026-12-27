@@ -74,7 +74,8 @@ fi
 echo "▶ Installing to $INSTALLED_PATH..."
 # Quit a running procman first. It asks before it stops running scripts, so the
 # answer can be no. Never force it: its scripts would run on without an owner.
-is_running() { pgrep -f "$INSTALLED_PATH/Contents/MacOS/" >/dev/null; }
+# `-a` finds it even if this script was started from its own script list.
+is_running() { pgrep -a -f "$INSTALLED_PATH/Contents/MacOS/" >/dev/null; }
 if is_running; then
   osascript -e 'quit app "procman"' 2>/dev/null || true
   for _ in 1 2 3 4 5 6; do
