@@ -83,7 +83,7 @@ async fn stopping_a_script_ends_the_daemon_it_detached() {
 async fn stopping_a_script_ends_a_daemon_that_has_only_just_started() {
     let lab = Lab::new();
     let detach = server_command(&lab.report("daemon"), "STAND_IN_BEHIND=daemon");
-    let command = format!("until [ -e go ]; do sleep 0.01; done; {detach}; sleep 30");
+    let command = format!("{}; {detach}; sleep 30", until("go"));
     let build = lab.script("build", &command);
     lab.pm.spawn(&build, lab.cwd()).await.unwrap();
     list_ports().await.unwrap();
@@ -524,6 +524,11 @@ fn runs_until_stopped(id: &str, clean_up: &str) -> String {
     )
 }
 
+/// A shell loop that waits for a file. It gives up after some 30 s for the same reason.
+fn until(file: &str) -> String {
+    format!("for i in {{1..1500}}; do [ -e {file} ] && break; sleep 0.02; done")
+}
+
 /// Longer than the default stop time, shorter than the one these tests configure.
 /// A second signal would end the `sleep`.
 const SLOW_CLEAN_UP: &str = "sleep 1.8 && touch cleaned-up";
@@ -757,8 +762,7 @@ impl NextLaunch {
 async fn next_launches(command: &'static str, args: serde_json::Value) -> [NextLaunch; 2] {
     let lab = Arc::new(Lab::new());
     let db = lab.script("db", "sleep 30");
-    let until_told = "until [ -e go ]; do sleep 0.02; done";
-    let mut slow = lab.script("slow", &runs_until_stopped("slow", until_told));
+    let mut slow = lab.script("slow", &runs_until_stopped("slow", &until("go")));
     let mut web = lab.script("web", "sleep 30");
     slow.depends_on = vec!["db".into()];
     web.depends_on = vec!["db".into()];
@@ -1012,8 +1016,8 @@ async fn quitting_stops_all_scripts_at_the_same_time() {
     let lab = Lab::new();
     // Each one finishes only after the other one was told to stop, too.
     let waits_for = |id: &str, other: &str| {
-        let clean_up =
-            format!("until [ -e {other}.stopping ]; do sleep 0.05; done; touch {id}.done");
+        let told = until(&format!("{other}.stopping"));
+        let clean_up = format!("{told}; touch {id}.done");
         lab.script(id, &runs_until_stopped(id, &clean_up))
     };
     let web = waits_for("web", "api");
@@ -1212,10 +1216,9 @@ async fn stopping_a_script_that_has_given_up_leaves_it_as_it_is() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_member_that_gives_up_during_a_group_stop_is_stopped_like_the_others() {
     let lab = Arc::new(Lab::new());
-    let until_told = "until [ -e go ]; do sleep 0.02; done";
-    let db = lab.script("db", &runs_until_stopped("db", until_told));
+    let db = lab.script("db", &runs_until_stopped("db", &until("go")));
     let mut api = crashes(&lab, 99);
-    api.command = "until [ -e db.stopping ]; do sleep 0.02; done; exit 1".into();
+    api.command = format!("{}; exit 1", until("db.stopping"));
     api.auto_restart_policy.as_mut().unwrap().max_retries = 1;
     for script in [&db, &api] {
         lab.pm.spawn(script, lab.cwd()).await.unwrap();
@@ -1426,10 +1429,7 @@ async fn starts_after_saving(
 ) -> usize {
     let lab = Lab::new();
     let mut script = crashes(&lab, 99);
-    script.command = format!(
-        "until [ -e crash ]; do sleep 0.05; done; {}",
-        script.command
-    );
+    script.command = format!("{}; {}", until("crash"), script.command);
     (script.auto_restart, script.auto_restart_policy) = before;
     let state = Arc::new(lab.state(lab.config(vec![script.clone()])));
     lab.pm.spawn(&script, lab.cwd()).await.unwrap();
