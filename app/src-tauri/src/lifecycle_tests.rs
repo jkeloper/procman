@@ -5,6 +5,8 @@ use crate::events::UiEvents;
 use crate::free_orphaned_ports;
 use crate::quit::stop_all_scripts;
 use crate::test_support::{port, server_command, wait_until, Lab};
+use crate::types::{AutoRestartPolicy, LogStream, Script};
+use std::time::Duration;
 
 // ---- Only what procman started may be ended -------------------------------------------------
 
@@ -211,4 +213,124 @@ async fn quitting_stops_all_scripts_at_the_same_time() {
 
     let finished = (lab.has("web.done"), lab.has("api.done"));
     assert_eq!(finished, (true, true), "one had to wait for the other");
+}
+
+// ---- Output ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn output_that_is_not_utf8_is_shown_and_the_script_runs_on() {
+    let lab = Lab::new();
+    let print = r"printf 'caf\xe9\n'; printf 'dos\r\n'; sleep 0.2; echo next";
+    let script = lab.script(
+        "legacy",
+        &format!("{print}; ({print}) >&2; touch reached-end; sleep 30"),
+    );
+
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+
+    let shown = |stream| -> Vec<String> {
+        let lines = lab.pm.log_tail("legacy", 100).into_iter();
+        let lines = lines.filter(|line| line.stream == stream);
+        lines.map(|line| line.text).collect()
+    };
+    wait_until(|| lab.has("reached-end") && shown(LogStream::Stderr).len() == 3).await;
+    assert_eq!(shown(LogStream::Stdout), ["caf\u{fffd}", "dos", "next"]);
+    assert_eq!(shown(LogStream::Stderr), ["caf\u{fffd}", "dos", "next"]);
+    assert!(lab.has("reached-end") && lab.pm.is_live("legacy"));
+}
+
+// ---- Automatic restart ----------------------------------------------------------------------
+
+/// How long the scripts below wait before they restart.
+const BACKOFF_MS: u32 = 500;
+
+/// Counts its starts in a file and crashes, until it was started `crashes` + 1 times.
+fn crashes(lab: &Lab, crashes: usize) -> Script {
+    let mut script = lab.script(
+        "api",
+        &format!("echo start >> starts; [ $(wc -l < starts) -gt {crashes} ] && sleep 30; exit 1"),
+    );
+    script.auto_restart_policy = Some(AutoRestartPolicy {
+        enabled: true,
+        max_retries: 5,
+        backoff_ms: BACKOFF_MS,
+        jitter_ms: 0,
+    });
+    script
+}
+
+fn starts(lab: &Lab) -> usize {
+    let log = std::fs::read_to_string(lab.dir.path().join("starts"));
+    log.map_or(0, |log| log.lines().count())
+}
+
+/// Start a script that always crashes, and wait until it waits for its restart.
+async fn waiting_for_restart() -> Lab {
+    let lab = Lab::new();
+    lab.pm.spawn(&crashes(&lab, 99), lab.cwd()).await.unwrap();
+    assert!(wait_until(|| starts(&lab) == 1 && !lab.pm.is_live("api")).await);
+    lab
+}
+
+async fn past_the_backoff() {
+    tokio::time::sleep(Duration::from_millis(u64::from(BACKOFF_MS) + 400)).await;
+}
+
+#[tokio::test]
+async fn a_crashed_script_restarts() {
+    let lab = Lab::new();
+    lab.pm.spawn(&crashes(&lab, 1), lab.cwd()).await.unwrap();
+
+    assert!(wait_until(|| starts(&lab) == 2).await);
+    assert!(lab.pm.is_live("api"));
+}
+
+#[tokio::test]
+async fn stopping_a_script_that_waits_for_its_restart_keeps_it_stopped() {
+    let lab = waiting_for_restart().await;
+
+    lab.pm.kill("api").await.unwrap();
+
+    past_the_backoff().await;
+    assert_eq!(starts(&lab), 1);
+}
+
+#[tokio::test]
+async fn dismissing_a_script_that_waits_for_its_restart_keeps_it_stopped() {
+    let lab = waiting_for_restart().await;
+
+    lab.pm.dismiss("api");
+
+    past_the_backoff().await;
+    assert_eq!(starts(&lab), 1);
+}
+
+/// The restart that was waiting before the manual start must not come back after the stop.
+#[tokio::test]
+async fn stopping_a_script_started_by_hand_while_it_waited_keeps_it_stopped() {
+    let lab = waiting_for_restart().await;
+    lab.pm
+        .spawn(&lab.script("api", "sleep 30"), lab.cwd())
+        .await
+        .unwrap();
+
+    lab.pm.kill("api").await.unwrap();
+
+    past_the_backoff().await;
+    assert_eq!(starts(&lab), 1);
+}
+
+/// The same with a start in a terminal, which ends by itself.
+#[tokio::test]
+async fn a_run_in_a_terminal_replaces_the_restart_that_was_waiting() {
+    let lab = waiting_for_restart().await;
+    let state = lab.state(lab.config(vec![lab.script("api", "true")]));
+    PtyManager::new(UiEvents::none())
+        .start_script("lab".into(), "api".into(), 80, 24, &state, &lab.pm)
+        .await
+        .unwrap();
+    assert!(wait_until(|| !lab.pm.is_live("api")).await);
+
+    past_the_backoff().await;
+    assert_eq!(starts(&lab), 1);
 }
