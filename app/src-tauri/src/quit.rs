@@ -10,7 +10,7 @@
 use crate::commands::process::shutdown_timeout_ms;
 use crate::process::ProcessManager;
 use crate::state::AppState;
-use objc2::ffi::class_addMethod;
+use objc2::ffi::class_replaceMethod;
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Imp, Sel};
 use objc2::{msg_send, sel, MainThreadMarker, MainThreadOnly};
@@ -28,17 +28,15 @@ pub(crate) fn install(app: &AppHandle) {
     let _ = APP.set(app.clone());
     let delegate: Option<Retained<AnyObject>> =
         ns_app().and_then(|ns_app| unsafe { msg_send![&ns_app, delegate] });
-    let added = delegate.is_some_and(|delegate| unsafe {
-        class_addMethod(
+    let delegate = delegate.expect("Tauri sets a delegate before it calls `setup`");
+    // Adds it, or replaces one that a later Tauri may have.
+    unsafe {
+        class_replaceMethod(
             std::ptr::from_ref(delegate.class()).cast_mut(),
             sel!(applicationShouldTerminate:),
             std::mem::transmute::<ShouldTerminate, Imp>(should_terminate),
             c"Q@:@".as_ptr(),
-        )
-        .as_bool()
-    });
-    if !added {
-        log::error!("quit: ⌘Q will stop running scripts without asking");
+        );
     }
 }
 
