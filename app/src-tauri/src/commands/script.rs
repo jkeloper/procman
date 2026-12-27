@@ -76,7 +76,9 @@ fn normalize_schedule(input: Option<ScheduleSpec>) -> Result<Option<ScheduleSpec
             Ok(None)
         };
     }
-    crate::scheduler::validate_cron_expr(&spec.cron)?;
+    if spec.enabled {
+        crate::scheduler::validate_cron_expr(&spec.cron)?;
+    }
     Ok(Some(spec))
 }
 
@@ -371,6 +373,12 @@ mod tests {
         let off = json!({ "enabled": false, "cron": "every night" });
         let saved = save(json!({ "schedule": off })).schedule;
         assert_eq!(serde_json::to_value(saved).unwrap(), off);
+
+        let on = ScheduleSpec {
+            enabled: true,
+            cron: "every night".into(),
+        };
+        assert!(normalize_schedule(Some(on)).is_err());
     }
 
     #[test]
