@@ -4,6 +4,7 @@ use crate::commands::port::{kill_port, list_ports};
 use crate::commands::pty::PtyManager;
 use crate::events::UiEvents;
 use crate::free_orphaned_ports;
+use crate::origin::ProcessIdentity;
 use crate::process::{ProcessSnapshot, RuntimeStatus};
 use crate::quit::stop_all_scripts;
 use crate::state::AppState;
@@ -11,6 +12,7 @@ use crate::test_support::{call_from_page, port, save_in_editor, server_command, 
 use crate::types::{AutoRestartPolicy, Group, GroupMember, LogStream, Script};
 use serde_json::json;
 use std::cell::Cell;
+use std::convert::identity;
 use std::future::Future;
 use std::net::TcpListener;
 use std::sync::Arc;
@@ -470,7 +472,7 @@ async fn stopping_a_script_ends_its_daemon_even_if_that_ignores_the_signal() {
 #[tokio::test(flavor = "multi_thread")]
 async fn quitting_does_not_cut_short_a_stop_that_is_under_way() {
     let lab = Lab::new();
-    let script = start_with_a_daemon_that_cleans_up(&lab).await;
+    let script = start_with_a_daemon_that_cleans_up(&lab, identity).await;
     let mut config = lab.config(vec![script]);
     config.settings.shutdown_timeout_ms = 5000;
     let state = lab.state(config);
@@ -488,7 +490,7 @@ async fn quitting_does_not_cut_short_a_stop_that_is_under_way() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stop_after_one_that_broke_off_tells_what_was_not_told_yet() {
     let lab = Lab::new();
-    start_with_a_daemon_that_cleans_up(&lab).await;
+    start_with_a_daemon_that_cleans_up(&lab, identity).await;
     let stop = || lab.pm.kill_with_timeout("db", 5000);
 
     let before_the_daemon_was_told = wait_until(|| lab.has("db.stopping"));
@@ -498,12 +500,53 @@ async fn a_stop_after_one_that_broke_off_tells_what_was_not_told_yet() {
     assert_eq!(cleaned_up(&lab), [true, true], "told twice, or not at all");
 }
 
-/// The script and its daemon each need a moment to finish once they are told to stop.
-async fn start_with_a_daemon_that_cleans_up(lab: &Lab) -> Script {
+/// Without that shell, nothing leads to the daemon any more.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_waits_for_a_stop_that_has_yet_to_tell_a_daemon() {
+    let lab = Lab::new();
+    let behind_a_shell = |program| format!("({program}) & wait");
+    let script = start_with_a_daemon_that_cleans_up(&lab, behind_a_shell).await;
+    let mut config = lab.config(vec![script]);
+    config.settings.shutdown_timeout_ms = 5000;
+    let state = lab.state(config);
+    let shell = ProcessIdentity::of(lab.pm.list()[0].pid).unwrap();
+
+    let pm = lab.pm.clone();
+    let stop = tokio::spawn(async move { pm.kill_with_timeout("db", 5000).await });
+    assert!(wait_until(|| !shell.is_alive()).await);
+    assert!(
+        lab.pm.is_live("db"),
+        "the program behind it is not done yet"
+    );
+    stop_all_scripts(&state, &lab.pm).await;
+
+    assert_eq!(cleaned_up(&lab), [true, true], "procman is gone too soon");
+    stop.await.unwrap().unwrap();
+}
+
+/// The daemon holds the port until then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_start_waits_for_the_daemon_that_the_last_stop_still_has_to_end() {
+    let lab = Lab::new();
+    start_with_a_daemon_that_cleans_up(&lab, identity).await;
+
+    let pm = lab.pm.clone();
+    let stop = tokio::spawn(async move { pm.kill_with_timeout("db", 5000).await });
+    assert!(wait_until(|| !lab.pm.is_live("db")).await);
+    let again = lab.script("db", "sleep 30");
+    lab.pm.spawn(&again, lab.cwd()).await.unwrap();
+
+    assert_eq!(cleaned_up(&lab), [true, true], "started too soon");
+    stop.await.unwrap().unwrap();
+}
+
+/// The script and its daemon each need a moment to finish once they are told to stop. `shape`
+/// says how the script starts its program.
+async fn start_with_a_daemon_that_cleans_up(lab: &Lab, shape: fn(String) -> String) -> Script {
     let extra = "STAND_IN_BEHIND=daemon STAND_IN_CLEANS_UP=1";
     let daemon = server_command(&lab.report("db"), extra);
     let program = runs_until_stopped("db", "sleep 0.5 && touch program-cleaned-up");
-    let script = lab.script("db", &format!("{daemon}; {program}"));
+    let script = lab.script("db", &format!("{daemon}; {}", shape(program)));
     lab.pm.spawn(&script, lab.cwd()).await.unwrap();
     lab.server("db").await;
     assert!(wait_until(|| lab.has("db.ready")).await);
