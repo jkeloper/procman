@@ -194,6 +194,8 @@ impl Lab {
             .env("STAND_IN_PROCMAN", id)
             .env("STAND_IN_EXTRA", extra)
             .env("STAND_IN_HOW", how)
+            // It is killed in the end and cannot remove the folder it makes for itself.
+            .env("TMPDIR", self.dir.path())
             .current_dir(self.dir.path())
             .spawn()
             .unwrap();
@@ -227,6 +229,7 @@ impl Lab {
 
 impl Drop for Lab {
     fn drop(&mut self) {
+        self.pm.runtime_store().close();
         for process in self.pm.list() {
             if process.status == RuntimeStatus::Running {
                 unsafe { libc::killpg(process.pid as i32, libc::SIGKILL) };
