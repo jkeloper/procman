@@ -20,7 +20,7 @@ Scripts, grouped launches, a virtualized log viewer, port dashboard, Cloudflare 
 
 - **Mission Control** — One global "All running" view aggregates every running/crashed process across all your projects on a single screen (crashed first, per-project labels, total CPU/RSS), with inline stop/restart/dismiss and multi-project log tracking — so you never have to dig into projects one by one to see what's alive.
 - **Scripts** — Auto-detect `package.json` / `Cargo.toml` / `go.mod` / `pyproject.toml` / `docker-compose.yml` / `.vscode/launch.json`; start/stop/restart with one click; login-shell (`zsh -l -c`) wrapping so `nvm`/`pyenv` PATHs survive. Stopping a script ends only what that script started, not other servers in the same folder or on the same port.
-- **Logs & terminal** — 5,000-line ring buffer per process, virtualized (`react-window`), ANSI color rendering, substring search, multi-tab switching, tear-off log windows, and an xterm.js PTY shell for interactive scripts. Backed by a SQLite FTS index for persistent history, about 100 MB of it; the oldest lines go first.
+- **Logs & terminal** — 5,000-line ring buffer per process, virtualized (`react-window`), ANSI color rendering, substring search, multi-tab switching, tear-off log windows, and an xterm.js PTY shell for interactive scripts. A SQLite FTS index keeps about 100 MB of persistent history, except of terminal runs; the oldest lines go first.
 - **Ports** — Declarative `ports[]` (multi-port per script; legacy `expected_port` migrated to `ports[0]` in config v4) + visibility-aware batched `lsof` polling + TCP liveness probes; one-click kill on conflicts.
 - **Groups** — "Morning Stack" style batches that launch scripts in `depends_on` topological order behind readiness gates (independent members start immediately; a crashed dependency fails fast); individual failures don't block the rest.
 - **Mobile** — iOS/PWA companion via Capacitor; QR-code pairing, full S1–S5 feature parity, local notifications for crashes/port conflicts/unreachable procman, pinned direct-LAN access on iOS, and HTTPS Cloudflare Tunnel access in the browser PWA.
@@ -165,7 +165,7 @@ Pull requests welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.
 
 - **Mission Control** — 전역 "All running" 뷰가 전 프로젝트의 running/crashed 프로세스를 한 화면에 집계(crashed 우선, 프로젝트 라벨, 전체 CPU/RSS)하고, 인라인 stop/restart/dismiss + 다중 프로젝트 로그 추적을 제공 — 프로젝트를 하나씩 들어가 보지 않아도 무엇이 살아있는지 즉시 파악.
 - **스크립트** — `package.json` / `Cargo.toml` / `go.mod` / `pyproject.toml` / `docker-compose.yml` / `.vscode/launch.json` 자동 감지, 원클릭 start/stop/restart, `zsh -l -c` 로그인 쉘 래핑으로 `nvm`/`pyenv` PATH 보존. 중지하면 그 스크립트가 띄운 것만 종료하고, 같은 폴더나 같은 포트의 다른 서버는 그대로 둠.
-- **로그 & 터미널** — 프로세스당 5,000라인 ring buffer, `react-window` 가상 스크롤, ANSI 컬러 렌더링, substring 검색, 멀티탭, 분리 로그 창, interactive script용 xterm.js PTY 셸. SQLite FTS 인덱스로 영구 히스토리 지원(약 100 MB, 오래된 줄부터 삭제).
+- **로그 & 터미널** — 프로세스당 5,000라인 ring buffer, `react-window` 가상 스크롤, ANSI 컬러 렌더링, substring 검색, 멀티탭, 분리 로그 창, interactive script용 xterm.js PTY 셸. SQLite FTS 인덱스로 영구 히스토리 지원(터미널 실행 제외, 약 100 MB, 오래된 줄부터 삭제).
 - **포트** — 선언형 `ports[]`(스크립트별 멀티 포트; 레거시 `expected_port`는 config v4에서 `ports[0]`로 마이그레이션) + visibility-aware 배치 `lsof` 폴링 + TCP liveness probe, 충돌 시 원클릭 kill.
 - **그룹** — "Morning Stack" 스타일로 `depends_on` 위상정렬 + readiness 게이트 순차 실행(독립 멤버는 즉시 시작, 크래시한 의존성은 fast-fail). 개별 실패가 나머지를 막지 않음.
 - **모바일** — Capacitor 기반 iOS/PWA 동반 앱. QR 코드 페어링, S1~S5 기능 전부 미러링, 크래시/포트 충돌/procman 접속 불가 로컬 알림, iOS의 인증서 고정 direct-LAN 접근, 브라우저 PWA의 HTTPS Cloudflare Tunnel 접근.

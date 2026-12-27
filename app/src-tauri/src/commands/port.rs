@@ -34,12 +34,12 @@ fn cache_cell() -> &'static StdMutex<Option<(Instant, Vec<PortInfo>)>> {
 }
 
 // WS3: cache the per-runtime ownership snapshot (the `ps` process-tree scan
-// plus a cwd lsof call) so a burst of read-path status/list queries
-// (Dashboard polls N scripts every 3-5s) builds it at most once per TTL
-// instead of once per script. Same 500ms window as the listening-ports
-// cache: a freshly-bound port still surfaces within one poll cycle, but the
-// O(N) fan-out of `ps`+`lsof` collapses to a single build. We store an Arc
-// so the read path clones a pointer, not the whole HashMap.
+// plus a look at where each listening process comes from) so a burst of
+// read-path status/list queries (Dashboard polls N scripts every 3-5s) builds
+// it at most once per TTL instead of once per script. Same 500ms window as the
+// listening-ports cache: a freshly-bound port still surfaces within one poll
+// cycle, but the O(N) fan-out collapses to a single build. We store an Arc so
+// the read path clones a pointer, not the whole HashMap.
 const OWNERSHIP_TTL: Duration = Duration::from_millis(500);
 
 static OWNERSHIP_CACHE: std::sync::OnceLock<StdMutex<Option<(Instant, Arc<PortOwnershipCache>)>>> =
@@ -64,8 +64,8 @@ pub(crate) struct PortOwnershipCache {
 impl PortOwnershipCache {
     /// Work out which script, if any, each listening process belongs to. Stopping a script ends
     /// what it owns here, so a process counts only with proof: it is in the script's process tree
-    /// or group, or it is a daemon that left the tree but works in the script's folder and carries
-    /// the script's [`Origin`].
+    /// or group, or it is a daemon that left the tree but works in the same folder as the script's
+    /// shell and carries the script's [`Origin`].
     ///
     /// One process-tree scan serves all roots.
     pub(crate) fn build(ports: &[PortInfo], roots: &[PortOwnerRoot]) -> Self {
@@ -150,8 +150,8 @@ pub(crate) async fn build_port_ownership_cache(
         .into_iter()
         // WS2 hardening: only Running processes are valid ownership roots.
         // A retained Crashed entry holds a dead pid the OS may have reused;
-        // using it as a root could mis-attribute an unrelated process tree
-        // (and its cwd-matched listeners) to the crashed script.
+        // using it as a root could mis-attribute an unrelated process tree to
+        // the crashed script.
         .filter(|process| process.status == crate::process::RuntimeStatus::Running)
         .filter_map(|process| {
             let project_id = script_projects.get(&process.id)?;
@@ -173,8 +173,8 @@ pub(crate) async fn build_port_ownership_cache(
 /// Conflict checks DO NOT use this (they run right before a spawn and must
 /// be fresh); they keep calling `build_port_ownership_cache` directly.
 ///
-/// `ports` only matters on a cache miss (it feeds the cwd-matching pass). On
-/// a hit we return the cached snapshot regardless, which is correct because
+/// `ports` only matters on a cache miss (it says which processes to look at).
+/// On a hit we return the cached snapshot regardless, which is correct because
 /// the cached snapshot was itself built from the same TTL-fresh listening
 /// list.
 pub(crate) async fn build_port_ownership_cache_cached(

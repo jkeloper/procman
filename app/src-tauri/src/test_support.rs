@@ -62,7 +62,7 @@ pub(crate) struct Lab {
 
 impl Lab {
     pub(crate) fn new() -> Self {
-        // Resolved, because `lsof` reports resolved folders and /var is a link on macOS.
+        // Resolved, because macOS reports the folder of a process without links, and /var is one.
         let temp = std::env::temp_dir().canonicalize().unwrap();
         let dir = tempfile::tempdir_in(temp).unwrap();
         let runtime = RuntimeStore::load(dir.path().join("runtime.json")).unwrap();

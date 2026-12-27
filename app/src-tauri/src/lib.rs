@@ -299,7 +299,8 @@ pub fn run() {
                     if window.label() != "main" {
                         return;
                     }
-                    // Closing the main window ends the app: ask as ⌘Q does.
+                    // Closing the main window ends the app (unless a log window is still open),
+                    // so ask as ⌘Q does.
                     if let Some(pm) = window.try_state::<ProcessManager>() {
                         if pm.running_count() > 0 || pm.is_stopping() {
                             api.prevent_close();
@@ -353,7 +354,8 @@ pub fn run() {
 ///
 /// Only what a procman that is gone started for that very script is ended. A server the user
 /// started, one that another running procman manages, or a shared tool that works elsewhere stays:
-/// if it is in the way, starting the script reports a port conflict, and the user decides.
+/// if it is in the way, starting the script outside a terminal reports a port conflict, and the
+/// user decides.
 async fn free_orphaned_ports(last_running: &[String], cfg: &types::AppConfig) {
     for project in &cfg.projects {
         let scripts = project.scripts.iter();

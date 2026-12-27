@@ -77,8 +77,7 @@ export function RestorePrompt({ projects }: Props) {
     if (answeredRef.current) return;
     answeredRef.current = true;
     setOpen(false);
-    // Clear before spawning so transient status events don't re-add the
-    // same set. Each successful spawn will re-mark itself via useProcessStatus.
+    // First, because the backend puts each script back into the list that it starts.
     await invoke('clear_last_running').catch(() => {});
     if (!start) return;
     // WS6 §5: fire all spawns concurrently instead of awaiting each in turn.

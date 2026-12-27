@@ -67,7 +67,7 @@ pub struct Script {
     #[serde(default)]
     pub auto_restart: bool,
     /// v3: Structured auto-restart policy (max_retries / backoff_ms / jitter_ms).
-    /// When present AND `enabled`, supersedes the legacy `auto_restart` bool.
+    /// When present, supersedes the legacy `auto_restart` bool, even if it is not `enabled`.
     /// When `None`, falls back to `auto_restart` (exponential backoff).
     #[serde(default)]
     pub auto_restart_policy: Option<AutoRestartPolicy>,
