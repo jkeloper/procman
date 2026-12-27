@@ -277,10 +277,9 @@ impl ProcessManager {
         self.pid_index.get(&pid).map(|r| r.value().clone())
     }
 
-    /// WS5: access the backing RuntimeStore so out-of-process callers (e.g.
-    /// the remote control server, which only holds a `ProcessManager` clone)
-    /// can mark a user-explicit stop in the session-restore set. `kill()`
-    /// itself never marks — only the explicit stop call sites do.
+    /// WS5: access the backing RuntimeStore, so that deleting a script or a
+    /// project can take it out of the session-restore set. A stop by the user
+    /// does that in `stop_for_good`; `kill()` itself never does.
     pub(crate) fn runtime_store(&self) -> &Arc<RuntimeStore> {
         &self.runtime_store
     }

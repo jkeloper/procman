@@ -62,7 +62,7 @@ pnpm tauri dev          # Vite + Tauri window on port 1420, <1s HMR
 ./scripts/install.sh --no-run   # install without launching
 ```
 
-An installed procman that is running scripts asks before it quits. If you refuse, nothing is installed.
+An installed procman that is running scripts asks before it quits. If you refuse, nothing is installed. 0.3.0 and older do not ask and kill the scripts at once, so stop them yourself before you install over one of those.
 
 ### Auto-rebuild on source changes
 ```bash
@@ -207,7 +207,7 @@ pnpm tauri dev          # Vite + Tauri 창 (port 1420, <1초 HMR)
 ./scripts/install.sh --no-run   # 설치만, 실행 X
 ```
 
-설치된 procman이 스크립트를 실행 중이면 종료하기 전에 먼저 묻고, 거절하면 아무것도 설치하지 않음.
+설치된 procman이 스크립트를 실행 중이면 종료하기 전에 먼저 묻고, 거절하면 아무것도 설치하지 않음. 0.3.0 이하는 묻지 않고 스크립트를 바로 강제 종료하므로, 그 위에 설치할 때는 먼저 직접 중지할 것.
 
 ### 소스 변경 자동 재빌드
 ```bash
