@@ -19,15 +19,15 @@ Scripts, grouped launches, a virtualized log viewer, port dashboard, Cloudflare 
 ## Features
 
 - **Mission Control** — One global "All running" view aggregates every running/crashed process across all your projects on a single screen (crashed first, per-project labels, total CPU/RSS), with inline stop/restart/dismiss and multi-project log tracking — so you never have to dig into projects one by one to see what's alive.
-- **Scripts** — Auto-detect `package.json` / `Cargo.toml` / `go.mod` / `pyproject.toml` / `docker-compose.yml` / `.vscode/launch.json`; start/stop/restart with one click; login-shell (`zsh -l -c`) wrapping so `nvm`/`pyenv` PATHs survive.
-- **Logs & terminal** — 5,000-line ring buffer per process, virtualized (`react-window`), ANSI color rendering, substring search, multi-tab switching, tear-off log windows, and an xterm.js PTY shell for interactive scripts. Backed by a SQLite FTS index for persistent history.
+- **Scripts** — Auto-detect `package.json` / `Cargo.toml` / `go.mod` / `pyproject.toml` / `docker-compose.yml` / `.vscode/launch.json`; start/stop/restart with one click; login-shell (`zsh -l -c`) wrapping so `nvm`/`pyenv` PATHs survive. Stopping a script ends only what that script started, not other servers in the same folder or on the same port.
+- **Logs & terminal** — 5,000-line ring buffer per process, virtualized (`react-window`), ANSI color rendering, substring search, multi-tab switching, tear-off log windows, and an xterm.js PTY shell for interactive scripts. Backed by a SQLite FTS index for persistent history, about 100 MB of it; the oldest lines go first.
 - **Ports** — Declarative `ports[]` (multi-port per script; legacy `expected_port` migrated to `ports[0]` in config v4) + visibility-aware batched `lsof` polling + TCP liveness probes; one-click kill on conflicts.
 - **Groups** — "Morning Stack" style batches that launch scripts in `depends_on` topological order behind readiness gates (independent members start immediately; a crashed dependency fails fast); individual failures don't block the rest.
 - **Mobile** — iOS/PWA companion via Capacitor; QR-code pairing, full S1–S5 feature parity, local notifications for crashes/port conflicts/unreachable procman, pinned direct-LAN access on iOS, and HTTPS Cloudflare Tunnel access in the browser PWA.
 - **Scheduling** — Five-field local-time cron schedules can repeat scripts without adding external cron jobs.
 - **Auto-updater** — Tauri signed update feed from the GitHub Releases channel.
 - **Docker Compose** — First-class project type; compose services are treated as scripts.
-- **Session restore** — Running scripts are snapshotted on exit and offered back on the next launch.
+- **Quitting & session restore** — Quitting asks before it stops running scripts and gives them the configured time to finish. They are offered back on the next launch.
 - **⌘K palette** — Fuzzy search across projects, scripts, and actions. Shortcuts for log drawer (`⌘L`) and dashboard (`⌘,`).
 
 ## Quick Start
@@ -62,10 +62,12 @@ pnpm tauri dev          # Vite + Tauri window on port 1420, <1s HMR
 ./scripts/install.sh --no-run   # install without launching
 ```
 
+An installed procman that is running scripts asks before it quits. If you refuse, nothing is installed.
+
 ### Auto-rebuild on source changes
 ```bash
 brew install fswatch
-./scripts/watch-install.sh              # debug build, re-installs on every save
+./scripts/watch-install.sh              # debug build, re-installs on every save (asks while scripts run)
 ./scripts/watch-install.sh --release    # release build
 ```
 
@@ -162,15 +164,15 @@ Pull requests welcome. See [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.
 ## 기능
 
 - **Mission Control** — 전역 "All running" 뷰가 전 프로젝트의 running/crashed 프로세스를 한 화면에 집계(crashed 우선, 프로젝트 라벨, 전체 CPU/RSS)하고, 인라인 stop/restart/dismiss + 다중 프로젝트 로그 추적을 제공 — 프로젝트를 하나씩 들어가 보지 않아도 무엇이 살아있는지 즉시 파악.
-- **스크립트** — `package.json` / `Cargo.toml` / `go.mod` / `pyproject.toml` / `docker-compose.yml` / `.vscode/launch.json` 자동 감지, 원클릭 start/stop/restart, `zsh -l -c` 로그인 쉘 래핑으로 `nvm`/`pyenv` PATH 보존.
-- **로그 & 터미널** — 프로세스당 5,000라인 ring buffer, `react-window` 가상 스크롤, ANSI 컬러 렌더링, substring 검색, 멀티탭, 분리 로그 창, interactive script용 xterm.js PTY 셸. SQLite FTS 인덱스로 영구 히스토리 지원.
+- **스크립트** — `package.json` / `Cargo.toml` / `go.mod` / `pyproject.toml` / `docker-compose.yml` / `.vscode/launch.json` 자동 감지, 원클릭 start/stop/restart, `zsh -l -c` 로그인 쉘 래핑으로 `nvm`/`pyenv` PATH 보존. 중지하면 그 스크립트가 띄운 것만 종료하고, 같은 폴더나 같은 포트의 다른 서버는 그대로 둠.
+- **로그 & 터미널** — 프로세스당 5,000라인 ring buffer, `react-window` 가상 스크롤, ANSI 컬러 렌더링, substring 검색, 멀티탭, 분리 로그 창, interactive script용 xterm.js PTY 셸. SQLite FTS 인덱스로 영구 히스토리 지원(약 100 MB, 오래된 줄부터 삭제).
 - **포트** — 선언형 `ports[]`(스크립트별 멀티 포트; 레거시 `expected_port`는 config v4에서 `ports[0]`로 마이그레이션) + visibility-aware 배치 `lsof` 폴링 + TCP liveness probe, 충돌 시 원클릭 kill.
 - **그룹** — "Morning Stack" 스타일로 `depends_on` 위상정렬 + readiness 게이트 순차 실행(독립 멤버는 즉시 시작, 크래시한 의존성은 fast-fail). 개별 실패가 나머지를 막지 않음.
 - **모바일** — Capacitor 기반 iOS/PWA 동반 앱. QR 코드 페어링, S1~S5 기능 전부 미러링, 크래시/포트 충돌/procman 접속 불가 로컬 알림, iOS의 인증서 고정 direct-LAN 접근, 브라우저 PWA의 HTTPS Cloudflare Tunnel 접근.
 - **스케줄링** — 외부 cron 없이 5필드 로컬 시간 cron 표현식으로 스크립트 반복 실행.
 - **자동 업데이터** — GitHub Releases 채널에서 Tauri 서명 업데이트 피드 수신.
 - **Docker Compose** — 1급 프로젝트 타입. compose 서비스를 스크립트로 취급.
-- **세션 복원** — 앱 종료 시 running 스크립트를 스냅샷, 재시작 시 복원 프롬프트.
+- **종료 & 세션 복원** — 실행 중인 스크립트가 있으면 종료하기 전에 먼저 묻고, 설정한 시간만큼 마무리할 시간을 줌. 다음 실행 때 복원 프롬프트.
 - **⌘K 팔레트** — 프로젝트/스크립트/액션 퍼지 검색. 로그 드로어(`⌘L`)와 대시보드(`⌘,`) 단축키 제공.
 
 ## 빠른 시작
@@ -205,10 +207,12 @@ pnpm tauri dev          # Vite + Tauri 창 (port 1420, <1초 HMR)
 ./scripts/install.sh --no-run   # 설치만, 실행 X
 ```
 
+설치된 procman이 스크립트를 실행 중이면 종료하기 전에 먼저 묻고, 거절하면 아무것도 설치하지 않음.
+
 ### 소스 변경 자동 재빌드
 ```bash
 brew install fswatch
-./scripts/watch-install.sh              # debug 빌드, 저장 시마다 재설치
+./scripts/watch-install.sh              # debug 빌드, 저장 시마다 재설치 (스크립트 실행 중이면 물어봄)
 ./scripts/watch-install.sh --release    # release 빌드
 ```
 

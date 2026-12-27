@@ -24,7 +24,7 @@ Public roadmap. Internal planning, decision logs, and completed-issue detail are
 - Start-at-login (LaunchAgent)
 - Runtime snapshot IPC + frontend `RuntimeProvider`
 - Backend `runtime://delta` metrics + ports events for lightweight runtime updates
-- Batched runtime port ownership cache for process-tree / cwd matching
+- Batched runtime port ownership cache: a script's process tree and group, and daemons that carry proof of their origin
 - Port ownership v3: backend-owned conflict checks across start / restart / start-all / group / remote paths
 - Frontend visibility-aware polling for dashboard / remote / declared-port hooks
 - LAN remote URL/TLS status display + backend LAN opt-in gate
@@ -38,6 +38,7 @@ Public roadmap. Internal planning, decision logs, and completed-issue detail are
 ## Current
 - **v0.3.0 release — done:** signed and notarized Apple Silicon DMG plus updater artifacts were published on 2026-07-09. GitHub Releases marks v0.3.0 as the latest stable release.
 - **Post-release hardening — in progress:** remote-access fail-closed behavior, bounded WebSocket backpressure, VS Code Webview CSP/safe rendering, complete CI gates, fail-closed release validation, and version/documentation consistency.
+- **Process safety and data loss — done, not released yet:** procman ends only processes it can prove it started, every way of quitting asks first and gives scripts their stop time, a stopped script stays stopped, and script edits, log history and projects are no longer lost. Details are in the changelog under `Unreleased`.
 - **LAN client trust — done:** Capacitor iOS routes LAN REST/WebSocket through native SHA-256 leaf pinning and fails closed; browser PWA direct LAN is disabled in favor of HTTPS Cloudflare Tunnel; certificate replacement requires explicit re-pairing. Native trust, real localhost pin match/mismatch, mobile policy, server boundary, and unsigned iOS simulator build gates pass.
 - v0.2.0 release hardening — **done** (v0.2.0 shipped signed + notarized via the pipeline: DMG + `.app.tar.gz`/`.sig` + `latest.json`, published 2026-04-25; 7 repo secrets + Developer ID cert + Tauri key all in place).
 
