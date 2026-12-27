@@ -440,8 +440,8 @@ async fn quitting_waits_for_a_program_whose_shell_ends_first() {
     assert!(lab.has("cleaned-up"), "procman did not wait for it");
 }
 
-/// Touches `alive` over and over and cannot be told to stop. Ends by itself after some 20 s.
-const DEAF: &str = "trap '' TERM HUP; for i in {1..400}; do touch alive; sleep 0.05; done";
+/// Adds a line to `alive` every 0.05 s and cannot be told to stop. Ends by itself after some 20 s.
+const DEAF: &str = "trap '' TERM HUP; for i in {1..400}; do echo >> alive; sleep 0.05; done";
 
 /// Nobody would end it later: procman does not list it any more.
 #[tokio::test]
@@ -457,12 +457,15 @@ async fn quitting_ends_a_program_that_ignores_the_signal_after_its_shell_has_end
         }
         assert!(wait_until(|| lab.has("alive")).await);
 
-        let started = std::time::Instant::now();
+        let alive = lab.dir.path().join("alive");
+        let lines = || std::fs::read(&alive).unwrap().len();
+        let before = lines();
+
         stop_all_scripts(&state, &lab.pm).await;
 
-        let took = started.elapsed();
-        assert!(took < Duration::from_secs(4), "1.5 s are configured");
-        std::fs::remove_file(lab.dir.path().join("alive")).unwrap();
+        // Not measured with a clock, because a busy computer slows both down.
+        assert!(lines() - before < 60, "it got twice the configured 1.5 s");
+        std::fs::remove_file(&alive).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!lab.has("alive"), "left behind, in_terminal: {in_terminal}");
     }
