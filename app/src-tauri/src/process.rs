@@ -10,6 +10,7 @@
 
 use crate::events::UiEvents;
 use crate::log_buffer::{LogBuffer, LogLine};
+use crate::origin::{Origin, ProcessIdentity};
 use crate::runtime_state::RuntimeStore;
 use crate::types::{
     clamp_shutdown_timeout_ms, AutoRestartPolicy, LogStream, Script, SHUTDOWN_TIMEOUT_MS_DEFAULT,
@@ -323,7 +324,7 @@ impl ProcessManager {
         cmd.args(["-l", "-c", &command_line])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .envs(script_env())
+            .envs(script_env(&script.id))
             .process_group(0);
         if let Some(ref d) = cwd {
             cmd.current_dir(d);
@@ -624,10 +625,11 @@ impl ProcessManager {
     /// Uses try_wait-based observation (via exited flag) so we never
     /// SIGKILL a pid that's already been reaped by the OS (UNI-2).
     ///
-    /// Enhanced: before killing the group, snapshot all descendant PIDs
-    /// holding ports (via lsof). After group kill, any survivors (detached
+    /// Enhanced: before killing the group, snapshot the script's processes
+    /// that hold ports (via lsof). After group kill, any survivors (detached
     /// daemons like Gradle) are individually SIGKILL'd so they can't leak
-    /// zombie ports.
+    /// zombie ports. Which processes count as the script's own is decided in
+    /// one place, `PortOwnershipCache::build`.
     ///
     /// WS9: works unchanged on PTY-backed entries (`register_pty`). `kill`
     /// is purely pid + flag driven; it does not care which backend spawned
@@ -679,12 +681,11 @@ impl ProcessManager {
             timeout_ms,
         );
 
-        // Snapshot all descendant PIDs holding ports BEFORE kill.
-        // This catches detached processes (Gradle daemon, etc.) that
-        // setsid/setpgid away from our group so killpg(pgid) misses them.
-        // `list_ports_for_script_pid` resolves the root_pid's cwd via `lsof`
-        // (to follow reparented daemons) and MUST run while the root is still
-        // alive — hence it stays *before* SIGTERM.
+        // Snapshot the script's port holders BEFORE the kill. This catches
+        // detached processes (Gradle daemon, etc.) that setsid/setpgid away
+        // from our group so killpg(pgid) misses them. `ports_of_script`
+        // compares their folder with the root's and MUST run while the root is
+        // still alive — hence it stays *before* SIGTERM.
         //
         // We snapshot for EVERY still-live script, not only port-declaring
         // ones: `ports` is optional UI/`depends_on` metadata, and a script
@@ -696,15 +697,16 @@ impl ProcessManager {
         //
         // WS2 hardening: the `!exited_flag` guard is the load-bearing one — a
         // retained Crashed entry has a dead pid the OS may have reused, and
-        // `list_ports_for_script_pid(reused_pid)` could attribute an unrelated
-        // live process tree as our "descendants" so the post-kill sweep below
+        // `ports_of_script(reused_pid)` could attribute an unrelated live
+        // process tree as our "descendants" so the post-kill sweep below
         // would SIGKILL innocent processes. Only snapshot while genuinely alive.
-        let descendant_pids: Vec<u32> = if !exited_flag.load(Ordering::SeqCst) {
-            crate::commands::port::list_ports_for_script_pid(pid)
+        let port_holders: Vec<ProcessIdentity> = if !exited_flag.load(Ordering::SeqCst) {
+            crate::commands::port::ports_of_script(pid, id)
                 .await
                 .unwrap_or_default()
                 .into_iter()
-                .map(|p| p.pid)
+                .filter(|p| p.pid != pid)
+                .filter_map(|p| ProcessIdentity::of(p.pid))
                 .collect()
         } else {
             Vec::new()
@@ -768,18 +770,12 @@ impl ProcessManager {
             elapsed,
             timeout_ms,
         );
-        // Kill any descendant port holders that survived the group kill
-        // (detached daemons, setsid'd children, etc.).
-        for dpid in &descendant_pids {
-            if *dpid == pid {
-                continue;
-            }
-            unsafe {
-                // Check if still alive before killing
-                if libc::kill(*dpid as i32, 0) == 0 {
-                    log::info!("killing orphan descendant pid {dpid} (survived group kill)");
-                    libc::kill(*dpid as i32, libc::SIGKILL);
-                }
+        // Kill any port holders that survived the group kill (detached
+        // daemons, setsid'd children, etc.).
+        for holder in port_holders {
+            if holder.is_alive() {
+                log::info!("killing pid {} (survived group kill)", holder.pid);
+                holder.signal(libc::SIGKILL);
             }
         }
 
@@ -806,14 +802,9 @@ impl ProcessManager {
         self.kill_with_timeout(&script.id, timeout_ms).await?;
         // log_clear is unnecessary here: kill() removed the DashMap entry
         // so the old LogBuffer is dropped; spawn_inner creates a fresh one.
-        let mut ports_to_free: Vec<u16> = script.ports.iter().map(|spec| spec.number).collect();
-        ports_to_free.sort_unstable();
-        ports_to_free.dedup();
-        let had_ports = !ports_to_free.is_empty();
-        for port in ports_to_free {
-            let _ = crate::commands::port::kill_port(port).await;
-        }
-        if had_ports {
+        // It also ended everything that belongs to the script. If a declared
+        // port is still taken, its holder is someone else's: leave it alone.
+        if !script.ports.is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
         self.clone()
@@ -1196,8 +1187,9 @@ impl ProcessManager {
 }
 
 /// Environment every script gets on top of procman's own, piped or in a terminal.
-pub(crate) fn script_env() -> Vec<(&'static str, String)> {
+pub(crate) fn script_env(script_id: &str) -> Vec<(&'static str, String)> {
     vec![
+        Origin::env_for(script_id),
         ("FORCE_COLOR", "1".into()),
         ("CLICOLOR_FORCE", "1".into()),
         ("TERM", "xterm-256color".into()),

@@ -23,6 +23,7 @@ mod events;
 mod lifecycle_tests;
 mod log_buffer;
 mod log_storage;
+mod origin;
 mod process;
 mod runtime_state;
 mod scheduler;
@@ -37,6 +38,7 @@ mod watcher;
 // Spike modules retained as reference for Sprint 2-3.
 
 use events::UiEvents;
+use origin::Origin;
 use process::ProcessManager;
 use runtime_state::RuntimeStore;
 use state::AppState;
@@ -167,19 +169,9 @@ pub fn run() {
                 });
             }
 
-            // Orphan cleanup: if procman was force-killed last time,
-            // child processes may still hold ports. For each script
-            // that was running in the previous session, kill anything
-            // occupying its declared ports so the user can restart
-            // cleanly without manual port cleanup.
-            //
-            // H6: verify the holder is plausibly ours before killing.
-            // Matching rule (union, any of):
-            //   (1) holder's cwd == project.path OR starts with project.path + "/"
-            //   (2) holder's command-line contains a meaningful substring of
-            //       script.command (first whitespace-delimited token ≥3 chars).
-            // If neither matches we log a warning and skip — better to leave
-            // a conflict that surfaces in the UI than nuke an unrelated daemon.
+            // Orphan cleanup: if procman was force-killed last time, its
+            // scripts' processes may still hold ports. Free them so the user
+            // can restart cleanly without manual port cleanup.
             {
                 let rs = app.state::<Arc<RuntimeStore>>().inner().clone();
                 let cfg_state = app.state::<Arc<AppState>>().inner().clone();
@@ -459,166 +451,34 @@ pub fn run() {
 }
 
 /// Free the declared ports of the scripts that were running when procman last ended.
+///
+/// Only what a procman that is gone started for that very script is ended. A server the user
+/// started, or one that another running procman manages, stays: if it is in the way, starting the
+/// script reports a port conflict, and the user decides.
 async fn free_orphaned_ports(last_running: &[String], cfg: &types::AppConfig) {
-    // (port, project_path, script_command)
-    let mut ports_to_clean: Vec<(u16, String, String)> = Vec::new();
-    for project in &cfg.projects {
-        for script in &project.scripts {
-            if last_running.contains(&script.id) {
-                // ports[] is the authoritative declared-port source.
-                for spec in &script.ports {
-                    ports_to_clean.push((
-                        spec.number,
-                        project.path.clone(),
-                        script.command.clone(),
-                    ));
-                }
-            }
-        }
-    }
-    for (port, project_path, script_command) in ports_to_clean {
-        let holders: Vec<types::PortInfo> = match commands::port::list_ports().await {
-            Ok(list) => list.into_iter().filter(|p| p.port == port).collect(),
-            Err(_) => Vec::new(),
-        };
-        if holders.is_empty() {
-            continue; // nothing to clean
-        }
-        let all_match = holders
-            .iter()
-            .all(|h| orphan_matches(h, &project_path, &script_command));
-        if !all_match {
-            for h in &holders {
+    let scripts = cfg.projects.iter().flat_map(|p| &p.scripts);
+    for script in scripts.filter(|s| last_running.contains(&s.id)) {
+        for spec in &script.ports {
+            let ports = commands::port::list_ports().await.unwrap_or_default();
+            let (left_behind, others): (Vec<_>, Vec<_>) = ports
+                .iter()
+                .filter(|p| p.port == spec.number)
+                .partition(|p| {
+                    Origin::of(p.pid)
+                        .is_some_and(|o| o.script_id == script.id && o.is_left_behind())
+                });
+            for p in others {
                 log::warn!(
-                    "orphan cleanup: skipping :{} (pid {} cmd {:?}) — doesn't match project path {:?} or command {:?}",
-                    port, h.pid, h.command, project_path, script_command
+                    "orphan cleanup: leaving :{} to pid {} ({})",
+                    p.port,
+                    p.pid,
+                    p.process_name
                 );
             }
-            continue;
+            if !left_behind.is_empty() {
+                commands::port::terminate(&left_behind).await;
+                log::info!("orphan cleanup: freed port {}", spec.number);
+            }
         }
-        if let Ok(()) = commands::port::kill_port(port).await {
-            log::info!("orphan cleanup: freed port {port}");
-        }
-    }
-}
-
-/// H6: decide whether `holder` of a port is plausibly a leftover of our
-/// previous procman run.
-///
-/// Returns true iff ANY of the following hold:
-///   (1) holder's cwd equals `project_path`, or is a descendant path of it.
-///   (2) holder's command line contains the first meaningful (≥3 char)
-///       token of `script_command`.
-///
-/// False-positives here cost a user daemon; false-negatives leave a port
-/// conflict for the user to resolve manually. We bias strongly toward
-/// false-negatives — a skipped orphan surfaces as a visible conflict in
-/// the dashboard, which is a tolerable nudge compared to nuking someone's
-/// unrelated `redis-server` on :6379.
-fn orphan_matches(holder: &types::PortInfo, project_path: &str, script_command: &str) -> bool {
-    // (1) cwd match
-    if let Some(cwd) = commands::port::lsof_cwd(holder.pid) {
-        if path_matches_project(&cwd, project_path) {
-            return true;
-        }
-    }
-    // (2) command-token match
-    if let Some(token) = first_meaningful_token(script_command) {
-        if holder.command.contains(&token) {
-            return true;
-        }
-    }
-    false
-}
-
-fn path_matches_project(cwd: &str, project_path: &str) -> bool {
-    if project_path.is_empty() {
-        return false;
-    }
-    if cwd == project_path {
-        return true;
-    }
-    // treat as prefix iff followed by separator — avoid /tmp/foo matching /tmp/foobar.
-    let with_sep = if project_path.ends_with('/') {
-        project_path.to_string()
-    } else {
-        format!("{project_path}/")
-    };
-    cwd.starts_with(&with_sep)
-}
-
-fn first_meaningful_token(cmd: &str) -> Option<String> {
-    cmd.split_whitespace()
-        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/'))
-        .find(|t| t.len() >= 3)
-        .map(|t| t.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::PortInfo;
-
-    fn holder(pid: u32, cmd: &str) -> PortInfo {
-        PortInfo {
-            port: 3000,
-            pid,
-            process_name: "test".into(),
-            command: cmd.into(),
-        }
-    }
-
-    #[test]
-    fn first_meaningful_token_skips_short() {
-        // single-char / 2-char tokens are too promiscuous ("go", "ls").
-        assert_eq!(first_meaningful_token("ls"), None);
-        assert_eq!(first_meaningful_token("go run main.go"), Some("run".into()));
-    }
-
-    #[test]
-    fn first_meaningful_token_picks_first_word() {
-        assert_eq!(
-            first_meaningful_token("pnpm dev --host"),
-            Some("pnpm".into())
-        );
-        assert_eq!(
-            first_meaningful_token("python -m uvicorn app:main"),
-            Some("python".into())
-        );
-    }
-
-    #[test]
-    fn path_matches_exact_and_descendant() {
-        assert!(path_matches_project("/Users/x/proj", "/Users/x/proj"));
-        assert!(path_matches_project("/Users/x/proj/sub", "/Users/x/proj"));
-        // adjacent prefix must NOT match.
-        assert!(!path_matches_project("/Users/x/project2", "/Users/x/proj"));
-        // empty project path is a no-match.
-        assert!(!path_matches_project("/anywhere", ""));
-    }
-
-    #[test]
-    fn orphan_matches_by_command_token() {
-        let h = holder(1234, "pnpm dev --host 0.0.0.0");
-        // cwd lookup will fail for pid 1234 (not running) — so this is a
-        // pure command-token match test.
-        assert!(orphan_matches(&h, "/nowhere", "pnpm dev"));
-    }
-
-    #[test]
-    fn orphan_does_not_match_unrelated() {
-        let h = holder(1234, "redis-server *:6379");
-        assert!(!orphan_matches(&h, "/nowhere", "pnpm dev"));
-    }
-
-    #[test]
-    fn orphan_matches_is_permissive_on_shared_token() {
-        // If the first token is common (e.g. "node") it'll match lots of
-        // things. We accept that — user's other node daemons are rare
-        // compared to procman's own children, and the alternative (too
-        // strict) defeats the cleanup's purpose. This test documents the
-        // current bias.
-        let h = holder(1234, "node /other/app/server.js");
-        assert!(orphan_matches(&h, "/nowhere", "node server.js"));
     }
 }

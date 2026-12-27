@@ -33,6 +33,20 @@ async fn stopping_a_script_ends_the_daemon_it_detached() {
     assert!(daemon.goes_down().await, "the daemon came from this script");
 }
 
+/// For example the shared adb server, which moves to "/".
+#[tokio::test]
+async fn stopping_a_script_leaves_a_shared_tool_it_woke_up_running() {
+    let lab = Lab::new();
+    let detach = server_command(&lab.report("tool"), "STAND_IN_DETACH=1");
+    let build = lab.script("build", &format!("(cd / && {detach}); sleep 30"));
+    lab.pm.spawn(&build, lab.cwd()).await.unwrap();
+    let tool = lab.server("tool").await;
+
+    lab.pm.kill("build").await.unwrap();
+
+    assert!(tool.stays_up().await, "other work may depend on this tool");
+}
+
 #[tokio::test]
 async fn restarting_a_script_leaves_whoever_holds_its_port_running() {
     let lab = Lab::new();
@@ -78,6 +92,17 @@ async fn starting_a_second_procman_leaves_the_first_ones_servers_running() {
     free_orphaned_ports(&["web".into()], &lab.config(vec![web])).await;
 
     assert!(server.stays_up().await, "the first procman still runs it");
+
+    let same_script = lab.script("web", &server_command(&lab.report("second"), ""));
+    lab.pm.spawn(&same_script, lab.cwd()).await.unwrap();
+    let second = lab.server("second").await;
+    lab.pm.kill("web").await.unwrap();
+
+    assert!(
+        second.goes_down().await,
+        "this procman's own copy must stop"
+    );
+    assert!(server.stays_up().await, "the first procman still runs it");
 }
 
 /// What the start-up clean-up is for.
@@ -96,4 +121,22 @@ async fn starting_procman_ends_what_a_killed_procman_left_behind() {
     free_orphaned_ports(&["web".into()], &lab.config(vec![web])).await;
 
     assert!(server.goes_down().await, "the port must be free again");
+}
+
+/// An editor that a script opened hands the script's environment on to its terminals, so a server
+/// the user starts there looks like something that script left behind.
+#[tokio::test]
+async fn starting_procman_leaves_what_came_from_a_different_script_running() {
+    let lab = Lab::new();
+    let (procman, server) = lab.start_other_procman("editor").await;
+    unsafe { libc::kill(procman as i32, libc::SIGKILL) };
+    let mut web = lab.script("web", "pnpm dev");
+    web.ports = vec![port(server.port)];
+
+    free_orphaned_ports(&["web".into()], &lab.config(vec![web])).await;
+
+    assert!(
+        server.stays_up().await,
+        "it is not a leftover of this script"
+    );
 }

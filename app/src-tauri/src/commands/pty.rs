@@ -188,7 +188,7 @@ impl PtyManager {
         let mut cmd = CommandBuilder::new("/bin/zsh");
         cmd.args(["-l", "-c", &command_line]);
         cmd.cwd(cwd);
-        for (name, value) in script_env() {
+        for (name, value) in script_env(&script_id) {
             cmd.env(name, value);
         }
 
