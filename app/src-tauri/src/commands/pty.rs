@@ -92,7 +92,7 @@ impl PtyManager {
             .unwrap_or_default()
     }
 
-    fn write(&self, id: &str, data: &str) -> Result<(), String> {
+    pub(crate) fn write(&self, id: &str, data: &str) -> Result<(), String> {
         let session = self
             .sessions
             .get(id)

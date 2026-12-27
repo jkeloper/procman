@@ -13,10 +13,23 @@ use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
 
-async fn start_in_terminal(lab: &Lab, state: &AppState, id: &str) -> Result<(), String> {
+async fn start_in_terminal(lab: &Lab, state: &AppState, id: &str) -> Result<Terminal, String> {
     let terminals = PtyManager::new(UiEvents::none());
     let started = terminals.start_script("lab".into(), id.into(), 80, 24, state, &lab.pm);
-    started.await.map(drop)
+    let id = started.await?.id;
+    Ok(Terminal { terminals, id })
+}
+
+#[derive(Clone)]
+struct Terminal {
+    terminals: PtyManager,
+    id: String,
+}
+
+impl Terminal {
+    fn type_in(&self, text: &str) {
+        self.terminals.write(&self.id, text).unwrap();
+    }
 }
 
 // ---- Only what procman started may be ended -------------------------------------------------
@@ -328,7 +341,8 @@ fn runs_until_stopped(id: &str, clean_up: &str) -> String {
 }
 
 /// Longer than the default stop time, shorter than the one these tests configure.
-const SLOW_CLEAN_UP: &str = "sleep 1.8; touch cleaned-up";
+/// A second signal would end the `sleep`.
+const SLOW_CLEAN_UP: &str = "sleep 1.8 && touch cleaned-up";
 
 #[tokio::test]
 async fn quitting_gives_a_script_the_configured_time_to_finish() {
@@ -452,22 +466,50 @@ async fn stopping_a_script_ends_its_daemon_even_if_that_ignores_the_signal() {
 #[tokio::test]
 async fn a_start_while_quitting_does_not_take_time_away_from_the_script() {
     let lab = Lab::new();
-    let clean_up = r#"trap "" TERM; sleep 3; touch cleaned-up"#;
-    let script = lab.script("db", &runs_until_stopped("db", clean_up));
+    let script = lab.script("db", &runs_until_stopped("db", SLOW_CLEAN_UP));
     lab.pm.spawn(&script, lab.cwd()).await.unwrap();
     assert!(wait_until(|| lab.has("db.ready")).await);
     let mut config = lab.config(vec![script.clone()]);
     config.settings.shutdown_timeout_ms = 5000;
     let state = lab.state(config);
 
-    let start = async {
+    let starts = async {
         assert!(wait_until(|| lab.has("db.stopping")).await);
-        lab.pm.spawn(&script, lab.cwd()).await
+        tokio::join!(
+            async { lab.pm.spawn(&script, lab.cwd()).await.is_err() },
+            async { start_in_terminal(&lab, &state, "db").await.is_err() },
+            async {
+                let restart = lab.pm.restart_with_timeout(&script, lab.cwd(), 5000);
+                restart.await.is_err()
+            },
+        )
     };
-    let ((), started) = tokio::join!(stop_all_scripts(&state, &lab.pm), start);
+    let ((), refused) = tokio::join!(stop_all_scripts(&state, &lab.pm), starts);
 
-    assert!(started.is_err());
+    assert_eq!(refused, (true, true, true));
     assert!(lab.has("cleaned-up"), "the script was cut off");
+}
+
+/// Most dev servers never read what is typed, and a terminal takes in only about 1 KB of lines.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quitting_works_while_a_program_does_not_read_what_is_typed() {
+    let lab = Lab::new();
+    let state = lab.state(lab.config(vec![lab.script("web", "sleep 8")]));
+    let terminal = start_in_terminal(&lab, &state, "web").await.unwrap();
+    for _ in 0..3 {
+        let terminal = terminal.clone();
+        tokio::spawn(async move { terminal.type_in(&"a pasted line\n".repeat(200)) });
+    }
+    // Not with tokio's timers: they stand still if typing blocks its threads.
+    std::thread::sleep(Duration::from_millis(200));
+
+    let started = std::time::Instant::now();
+    stop_all_scripts(&state, &lab.pm).await;
+
+    assert!(
+        started.elapsed() < Duration::from_secs(4),
+        "quitting waits until the program reads"
+    );
 }
 
 /// One after the other would add up the stop times and hold up a log-out.
@@ -494,6 +536,21 @@ async fn quitting_stops_all_scripts_at_the_same_time() {
 }
 
 // ---- Output ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn what_is_typed_reaches_the_program_in_order() {
+    let lab = Lab::new();
+    let ask = lab.script("ask", "read line; echo $line > answer");
+    let state = lab.state(lab.config(vec![ask]));
+    let terminal = start_in_terminal(&lab, &state, "ask").await.unwrap();
+
+    for typed in ["he", "llo", "\n"] {
+        terminal.type_in(typed);
+    }
+
+    let answer = lab.dir.path().join("answer");
+    assert!(wait_until(|| std::fs::read_to_string(&answer).is_ok_and(|a| a == "hello\n")).await);
+}
 
 #[tokio::test]
 async fn output_that_is_not_utf8_is_shown_and_the_script_runs_on() {
@@ -741,7 +798,7 @@ async fn a_script_whose_folder_is_gone_does_not_run_in_a_terminal() {
 
     let started = start_in_terminal(&lab, &lab.state(config), "clean").await;
 
-    let error = started.expect_err("there is no folder to run in");
+    let error = started.err().expect("there is no folder to run in");
     assert!(error.contains(&gone), "{error}");
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!ran.exists());
