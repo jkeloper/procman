@@ -28,6 +28,7 @@ export function RestorePrompt({ projects }: Props) {
   // Without this guard, every reorder / scan / config-changed reload
   // re-triggers the prompt because the `projects` reference changes.
   const checkedRef = useRef(false);
+  const startedRef = useRef(false);
   const toast = useToast();
 
   useEffect(() => {
@@ -72,6 +73,9 @@ export function RestorePrompt({ projects }: Props) {
   }, [projects]);
 
   async function restoreAll() {
+    // The button takes a second click while the dialog closes.
+    if (startedRef.current) return;
+    startedRef.current = true;
     setOpen(false);
     // Clear before spawning so transient status events don't re-add the
     // same set. Each successful spawn will re-mark itself via useProcessStatus.
