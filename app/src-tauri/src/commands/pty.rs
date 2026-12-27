@@ -80,7 +80,7 @@ impl PtyManager {
             .map(|entry| entry.value().info.clone())
     }
 
-    fn snapshot(&self, id: &str) -> Vec<String> {
+    pub(crate) fn snapshot(&self, id: &str) -> Vec<String> {
         self.sessions
             .get(id)
             .map(|session| {

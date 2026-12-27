@@ -34,6 +34,10 @@ impl Terminal {
     fn type_in(&self, text: &str) {
         self.terminals.write(&self.id, text).unwrap();
     }
+
+    fn shown(&self) -> String {
+        self.terminals.snapshot(&self.id).concat()
+    }
 }
 
 // ---- Only what procman started may be ended -------------------------------------------------
@@ -185,19 +189,18 @@ async fn stopping_a_script_ends_what_a_killed_procman_left_behind_of_it() {
 async fn restarting_a_script_leaves_whoever_holds_its_port_running() {
     let lab = Lab::new();
     let elsewhere = tempfile::tempdir().unwrap();
-    let by_hand = lab.start_by_hand("by-hand", elsewhere.path()).await;
-    let mut web = lab.script("web", "sleep 30");
-    web.ports = vec![port(by_hand.port)];
+    for (name, folder) in [("here", lab.dir.path()), ("elsewhere", elsewhere.path())] {
+        let by_hand = lab.start_by_hand(name, folder).await;
+        let mut web = lab.script("web", "sleep 30");
+        web.ports = vec![port(by_hand.port)];
 
-    lab.pm
-        .restart_with_timeout(&web, lab.cwd(), 1500)
-        .await
-        .unwrap();
+        lab.pm
+            .restart_with_timeout(&web, lab.cwd(), 1500)
+            .await
+            .unwrap();
 
-    assert!(
-        by_hand.stays_up().await,
-        "procman did not start this server"
-    );
+        assert!(by_hand.stays_up().await, "{name}: not procman's server");
+    }
 }
 
 /// The user quit procman the normal way and then started the same server in a terminal.
@@ -451,12 +454,30 @@ async fn quitting_ends_a_program_that_ignores_the_signal_after_its_shell_has_end
         }
         assert!(wait_until(|| lab.has("alive")).await);
 
+        let started = std::time::Instant::now();
         stop_all_scripts(&state, &lab.pm).await;
 
+        let took = started.elapsed();
+        assert!(took < Duration::from_secs(4), "1.5 s are configured");
         std::fs::remove_file(lab.dir.path().join("alive")).unwrap();
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert!(!lab.has("alive"), "left behind, in_terminal: {in_terminal}");
     }
+}
+
+/// The question names this number. A script that has given up is only there for its log.
+#[tokio::test]
+async fn quitting_asks_about_what_runs_piped_and_in_a_terminal() {
+    let lab = Lab::new();
+    let state = lab.state(lab.config(vec![lab.script("terminal", "sleep 30")]));
+    start_in_terminal(&lab, &state, "terminal").await.unwrap();
+    for (id, command) in [("piped", "sleep 30"), ("given-up", "exit 1")] {
+        let script = lab.script(id, command);
+        lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    }
+    assert!(wait_until(|| lab.pm.has_given_up("given-up")).await);
+
+    assert_eq!(lab.pm.running_count(), 2);
 }
 
 /// Only a stop waits for the rest: a script may be there to start something and be done.
@@ -864,6 +885,19 @@ async fn output_that_is_not_utf8_is_shown_and_the_script_runs_on() {
     assert_eq!(shown(LogStream::Stdout), ["caf\u{fffd}", "dos", "next"]);
     assert_eq!(shown(LogStream::Stderr), ["caf\u{fffd}", "dos", "next"]);
     assert!(lab.has("reached-end") && lab.pm.is_live("legacy"));
+}
+
+#[tokio::test]
+async fn output_that_is_not_utf8_is_shown_in_a_terminal_and_the_script_runs_on() {
+    let lab = Lab::new();
+    let print = r"printf 'caf\xe9\n'; sleep 0.2; echo next; sleep 30";
+    let state = lab.state(lab.config(vec![lab.script("legacy", print)]));
+
+    let terminal = start_in_terminal(&lab, &state, "legacy").await.unwrap();
+
+    let shows = |text| terminal.shown().contains(text);
+    assert!(wait_until(|| shows("caf\u{fffd}\r\nnext\r\n")).await);
+    assert!(lab.pm.is_live("legacy"));
 }
 
 // ---- Automatic restart ----------------------------------------------------------------------
