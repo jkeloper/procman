@@ -23,8 +23,8 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{ChildStderr, ChildStdout, Command};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Command;
 
 const LOG_CAPACITY_DEFAULT: usize = 5000;
 const KILL_GRACE_MS: u64 = SHUTDOWN_TIMEOUT_MS_DEFAULT;
@@ -346,14 +346,16 @@ impl ProcessManager {
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
 
-        spawn_reader_stdout(
+        spawn_reader(
             stdout,
+            LogStream::Stdout,
             script.id.clone(),
             Arc::clone(&log_buffer),
             self.app.clone(),
         );
-        spawn_reader_stderr(
+        spawn_reader(
             stderr,
+            LogStream::Stderr,
             script.id.clone(),
             Arc::clone(&log_buffer),
             self.app.clone(),
@@ -1285,58 +1287,41 @@ fn sample_metrics(pids: &[u32]) -> std::collections::HashMap<u32, (f32, u64)> {
     out
 }
 
-fn spawn_reader_stdout(stdout: ChildStdout, id: String, buf: Arc<Mutex<LogBuffer>>, app: UiEvents) {
+/// Bytes that are not UTF-8 are shown as `�`. The reader must not give up on them: once
+/// nobody reads its output, the script dies at its next line (SIGPIPE).
+fn spawn_reader(
+    output: impl AsyncRead + Unpin + Send + 'static,
+    stream: LogStream,
+    id: String,
+    buf: Arc<Mutex<LogBuffer>>,
+    app: UiEvents,
+) {
+    let stream_name = match stream {
+        LogStream::Stdout => "stdout",
+        LogStream::Stderr => "stderr",
+    };
     tokio::spawn(async move {
-        let mut lines = BufReader::new(stdout).lines();
+        let mut lines = BufReader::new(output).split(b'\n');
         loop {
-            match lines.next_line().await {
+            match lines.next_segment().await {
                 Ok(Some(line)) => {
-                    let truncated = truncate_line(line);
-                    let entry = buf.lock().unwrap().push(LogStream::Stdout, truncated);
+                    let line = line.strip_suffix(b"\r").unwrap_or(&line);
+                    let truncated = truncate_line(String::from_utf8_lossy(line).into_owned());
+                    let entry = buf.lock().unwrap().push(stream, truncated);
                     // Worker K: shadow every line into sqlite for long-term
                     // search. Non-blocking (channel try_send); drops on full.
                     crate::log_storage::append(crate::log_storage::LogLineRecord {
                         ts_ms: entry.ts_ms,
                         script_id: id.clone(),
                         seq: entry.seq,
-                        stream: "stdout".into(),
+                        stream: stream_name.into(),
                         line: entry.text.clone(),
                     });
                     let _ = app.emit(&format!("log://{id}"), entry);
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    let msg = format!("[procman: stdout read error: {e}]");
-                    let entry = buf.lock().unwrap().push(LogStream::Stderr, msg);
-                    let _ = app.emit(&format!("log://{id}"), entry);
-                    break;
-                }
-            }
-        }
-    });
-}
-
-fn spawn_reader_stderr(stderr: ChildStderr, id: String, buf: Arc<Mutex<LogBuffer>>, app: UiEvents) {
-    tokio::spawn(async move {
-        let mut lines = BufReader::new(stderr).lines();
-        loop {
-            match lines.next_line().await {
-                Ok(Some(line)) => {
-                    let truncated = truncate_line(line);
-                    let entry = buf.lock().unwrap().push(LogStream::Stderr, truncated);
-                    // Worker K: shadow stderr lines too.
-                    crate::log_storage::append(crate::log_storage::LogLineRecord {
-                        ts_ms: entry.ts_ms,
-                        script_id: id.clone(),
-                        seq: entry.seq,
-                        stream: "stderr".into(),
-                        line: entry.text.clone(),
-                    });
-                    let _ = app.emit(&format!("log://{id}"), entry);
-                }
-                Ok(None) => break,
-                Err(e) => {
-                    let msg = format!("[procman: stderr read error: {e}]");
+                    let msg = format!("[procman: {stream_name} read error: {e}]");
                     let entry = buf.lock().unwrap().push(LogStream::Stderr, msg);
                     let _ = app.emit(&format!("log://{id}"), entry);
                     break;
