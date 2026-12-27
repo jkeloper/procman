@@ -4,9 +4,16 @@ use crate::commands::pty::PtyManager;
 use crate::events::UiEvents;
 use crate::free_orphaned_ports;
 use crate::quit::stop_all_scripts;
+use crate::state::AppState;
 use crate::test_support::{port, server_command, wait_until, Lab};
 use crate::types::{AutoRestartPolicy, LogStream, Script};
 use std::time::Duration;
+
+async fn start_in_terminal(lab: &Lab, state: &AppState, id: &str) -> Result<(), String> {
+    let terminals = PtyManager::new(UiEvents::none());
+    let started = terminals.start_script("lab".into(), id.into(), 80, 24, state, &lab.pm);
+    started.await.map(drop)
+}
 
 // ---- Only what procman started may be ended -------------------------------------------------
 
@@ -31,6 +38,20 @@ async fn stopping_a_script_ends_the_daemon_it_detached() {
     let detach = server_command(&lab.report("daemon"), "STAND_IN_DETACH=1");
     let build = lab.script("build", &format!("{detach}; sleep 30"));
     lab.pm.spawn(&build, lab.cwd()).await.unwrap();
+    let daemon = lab.server("daemon").await;
+
+    lab.pm.kill("build").await.unwrap();
+
+    assert!(daemon.goes_down().await, "the daemon came from this script");
+}
+
+#[tokio::test]
+async fn stopping_a_script_in_a_terminal_ends_the_daemon_it_detached() {
+    let lab = Lab::new();
+    let detach = server_command(&lab.report("daemon"), "STAND_IN_DETACH=1");
+    let build = lab.script("build", &format!("{detach}; sleep 30"));
+    let state = lab.state(lab.config(vec![build]));
+    start_in_terminal(&lab, &state, "build").await.unwrap();
     let daemon = lab.server("daemon").await;
 
     lab.pm.kill("build").await.unwrap();
@@ -181,10 +202,7 @@ async fn quitting_gives_a_script_in_a_terminal_the_configured_time_to_finish() {
     let mut config = lab.config(vec![script]);
     config.settings.shutdown_timeout_ms = 5000;
     let state = lab.state(config);
-    PtyManager::new(UiEvents::none())
-        .start_script("lab".into(), "db".into(), 80, 24, &state, &lab.pm)
-        .await
-        .unwrap();
+    start_in_terminal(&lab, &state, "db").await.unwrap();
     assert!(wait_until(|| lab.has("db.ready")).await);
 
     stop_all_scripts(&state, &lab.pm).await;
@@ -327,10 +345,7 @@ async fn a_run_in_a_terminal_replaces_the_restart_that_was_waiting() {
     let lab = Lab::new();
     wait_for_restart(&lab).await;
     let state = lab.state(lab.config(vec![lab.script("api", "true")]));
-    PtyManager::new(UiEvents::none())
-        .start_script("lab".into(), "api".into(), 80, 24, &state, &lab.pm)
-        .await
-        .unwrap();
+    start_in_terminal(&lab, &state, "api").await.unwrap();
     assert!(wait_until(|| !lab.pm.is_live("api")).await);
 
     past_the_backoff().await;
@@ -345,17 +360,8 @@ async fn a_run_in_a_terminal_replaces_the_one_that_is_running() {
     lab.pm.spawn(&script, lab.cwd()).await.unwrap();
     assert!(wait_until(|| lab.has("db.ready")).await);
 
-    PtyManager::new(UiEvents::none())
-        .start_script(
-            "lab".into(),
-            "db".into(),
-            80,
-            24,
-            &lab.state(lab.config(vec![script])),
-            &lab.pm,
-        )
-        .await
-        .unwrap();
+    let state = lab.state(lab.config(vec![script]));
+    start_in_terminal(&lab, &state, "db").await.unwrap();
 
     assert!(lab.has("db.stopping"), "the first run must be stopped");
     assert!(lab.pm.is_live("db"));
@@ -453,4 +459,29 @@ async fn no_script_starts_while_procman_quits() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!lab.has("late.started"), "a script was left behind");
     assert_eq!(lab.pm.running_count(), 0);
+}
+
+// ---- A project folder that is gone ----------------------------------------------------------
+
+/// A terminal falls back to the home folder, and the command would run there.
+#[tokio::test]
+async fn a_script_whose_folder_is_gone_does_not_run_in_a_terminal() {
+    let lab = Lab::new();
+    lab.pm
+        .spawn(&lab.script("clean", "sleep 30"), lab.cwd())
+        .await
+        .unwrap();
+    let ran = lab.dir.path().join("ran");
+    let clean = lab.script("clean", &format!("touch '{}'", ran.display()));
+    let mut config = lab.config(vec![clean]);
+    let gone = lab.dir.path().join("gone").display().to_string();
+    config.projects[0].path = gone.clone();
+
+    let started = start_in_terminal(&lab, &lab.state(config), "clean").await;
+
+    let error = started.expect_err("there is no folder to run in");
+    assert!(error.contains(&gone), "{error}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!ran.exists());
+    assert!(lab.pm.is_live("clean"), "the run there was must stay");
 }

@@ -276,3 +276,92 @@ pub async fn delete_script(
         .map_err(|e| e.to_string())?;
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::Lab;
+    use crate::types::AutoRestartPolicy;
+    use serde_json::{json, Value};
+    use tauri::test::{get_ipc_response, mock_builder, mock_context, noop_assets, INVOKE_KEY};
+
+    /// A script with every optional field set.
+    fn script(lab: &Lab) -> Script {
+        Script {
+            env_file: Some(".env.local".into()),
+            schedule: Some(ScheduleSpec {
+                enabled: true,
+                cron: "0 2 * * *".into(),
+            }),
+            auto_restart_policy: Some(AutoRestartPolicy::default()),
+            depends_on: vec!["db".into()],
+            ..lab.script("nightly", "echo hi")
+        }
+    }
+
+    /// Send `changes` the way the window does, and return the script as it is saved then.
+    fn save(changes: Value) -> Script {
+        let lab = Lab::new();
+        let state = Arc::new(lab.state(lab.config(vec![script(&lab)])));
+        let app = mock_builder()
+            .enable_macos_default_menu(false)
+            .manage(Arc::clone(&state))
+            .manage(lab.pm.clone())
+            .invoke_handler(tauri::generate_handler![update_script])
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        let window = tauri::WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        let mut body = json!({ "projectId": "lab", "id": "nightly" });
+        let changes = changes.as_object().unwrap().clone();
+        body.as_object_mut().unwrap().extend(changes);
+        let request = tauri::webview::InvokeRequest {
+            cmd: "update_script".into(),
+            callback: tauri::ipc::CallbackFn(0),
+            error: tauri::ipc::CallbackFn(1),
+            url: "tauri://localhost".parse().unwrap(),
+            body: tauri::ipc::InvokeBody::Json(body),
+            headers: Default::default(),
+            invoke_key: INVOKE_KEY.to_string(),
+        };
+        get_ipc_response(&window, request).expect("the command must succeed");
+        let saved = state.config.blocking_lock().projects[0].scripts[0].clone();
+        saved
+    }
+
+    #[test]
+    fn switching_the_schedule_off_is_saved() {
+        assert_eq!(save(json!({ "schedule": null })).schedule, None);
+    }
+
+    #[test]
+    fn emptying_the_env_file_is_saved() {
+        assert_eq!(save(json!({ "envFile": null })).env_file, None);
+    }
+
+    #[test]
+    fn a_restart_policy_is_saved() {
+        let off = json!({ "enabled": false, "max_retries": 3, "backoff_ms": 200, "jitter_ms": 0 });
+        let saved = save(json!({ "autoRestartPolicy": off }));
+        assert_eq!(
+            serde_json::to_value(saved.auto_restart_policy).unwrap(),
+            off
+        );
+
+        assert_eq!(
+            save(json!({ "autoRestartPolicy": null })).auto_restart_policy,
+            None
+        );
+    }
+
+    #[test]
+    fn what_is_not_sent_stays_as_it_is() {
+        let before = script(&Lab::new());
+        let expected = Script {
+            name: "weekly".into(),
+            ..before
+        };
+        assert_eq!(save(json!({ "name": "weekly" })), expected);
+    }
+}
