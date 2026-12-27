@@ -119,7 +119,6 @@ mod tests {
     use notify::event::{CreateKind, RemoveKind};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
-    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Mutex;
 
     const LONGER_THAN_THE_DEBOUNCE: Duration = DEBOUNCE.saturating_mul(3);
@@ -154,6 +153,8 @@ mod tests {
                 reported,
             };
             watched.write("shop");
+            // macOS often still reports what was written just before a watch began.
+            thread::sleep(DEBOUNCE);
             let (state, reported) = (Arc::clone(&watched.state), Arc::clone(&watched.reported));
             spawn_config_watcher(Arc::clone(&watched.state), move || {
                 let now = projects(&state.config.blocking_lock());
@@ -261,6 +262,7 @@ mod tests {
         assert!(read.await, "{:?}", watched.reported());
     }
 
+    /// Another program writes the file in six steps with short pauses.
     #[test]
     fn a_file_that_is_still_being_written_is_not_read_yet() {
         let file = Path::new("/procman/config.yaml");
@@ -269,21 +271,26 @@ mod tests {
             EventKind::Create(CreateKind::File),
             EventKind::Modify(ModifyKind::Any),
         ];
-        // Longer than the debounce in all, but with much shorter pauses.
-        let steps = steps.into_iter().cycle().take(6);
         let (tx, rx) = channel();
-        let done = AtomicUsize::new(0);
-
-        thread::scope(|scope| {
-            scope.spawn(|| {
-                for step in steps {
-                    thread::sleep(DEBOUNCE / 4);
-                    done.fetch_add(1, Ordering::SeqCst);
-                    tx.send(Ok(Event::new(step).add_path(file.into()))).unwrap();
-                }
-            });
-            assert!(wait_for_change(&rx, file));
-            assert_eq!(done.load(Ordering::SeqCst), 6, "it was read too early");
+        let events = tx.clone(); // the watch goes on after the last step
+        let writer = thread::spawn(move || {
+            let write = |step| {
+                thread::sleep(DEBOUNCE / 4);
+                let now = Instant::now();
+                let event = Event::new(step).add_path(file.into());
+                events.send(Ok(event)).unwrap();
+                now
+            };
+            steps.into_iter().cycle().take(6).map(write).collect()
         });
+
+        assert!(wait_for_change(&rx, file));
+        let read = Instant::now();
+
+        let written: Vec<Instant> = writer.join().unwrap();
+        // What is still in the queue was written after that.
+        let before = &written[..written.len() - rx.try_iter().count()];
+        let pause = read - *before.last().unwrap();
+        assert!(pause >= DEBOUNCE, "it was read {pause:?} after a step");
     }
 }
