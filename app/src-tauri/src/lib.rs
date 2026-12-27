@@ -73,7 +73,6 @@ pub fn run() {
     }
 
     let watch_state = Arc::clone(&app_state);
-    let watch_path = config_path.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -132,7 +131,12 @@ pub fn run() {
                 )?;
             }
             log::info!("procman started, config at {config_path:?}");
-            watcher::spawn_config_watcher(app.handle().clone(), watch_state, watch_path);
+            let changed_ui = UiEvents::new(app.handle().clone());
+            watcher::spawn_config_watcher(watch_state, move || {
+                if let Err(e) = changed_ui.emit("config-changed", ()) {
+                    log::warn!("emit config-changed failed: {e}");
+                }
+            });
 
             // Tunnel recovery: re-map running cloudflared processes to
             // scripts so the UI shows them without the user re-creating.

@@ -7,48 +7,50 @@
 //     short cooldown (200ms) because editors often emit rename+create when
 //     saving (vim, etc.).
 //   - We run the watcher on a dedicated OS thread since notify's callback
-//     interface is sync. The thread emits Tauri events via the AppHandle.
+//     interface is sync.
 
 use crate::config_store::ConfigStore;
 use crate::state::AppState;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
-use std::path::PathBuf;
 use std::sync::mpsc::channel;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
-use tauri::{AppHandle, Emitter};
 
 const DEBOUNCE_MS: u64 = 200;
 
-pub fn spawn_config_watcher(app: AppHandle, state: Arc<AppState>, config_path: PathBuf) {
+/// Take over what other programs write to the config file, and call `changed` each time. The watch
+/// is on when this returns.
+pub fn spawn_config_watcher(state: Arc<AppState>, changed: impl Fn() + Send + 'static) {
+    let config_path = state.config_path.clone();
+    let (tx, rx) = channel::<notify::Result<Event>>();
+    let mut watcher: RecommendedWatcher = match notify::recommended_watcher(tx) {
+        Ok(w) => w,
+        Err(e) => {
+            log::error!("notify init failed: {e}");
+            return;
+        }
+    };
+
+    // Watch the parent directory — watching a non-existent file fails.
+    let parent = match config_path.parent() {
+        Some(p) => p.to_path_buf(),
+        None => {
+            log::error!("config path has no parent: {config_path:?}");
+            return;
+        }
+    };
+    if std::fs::create_dir_all(&parent).is_err() {
+        log::error!("could not create {parent:?}");
+        return;
+    }
+    if let Err(e) = watcher.watch(&parent, RecursiveMode::NonRecursive) {
+        log::error!("watcher.watch failed: {e}");
+        return;
+    }
+
     thread::spawn(move || {
-        let (tx, rx) = channel::<notify::Result<Event>>();
-        let mut watcher: RecommendedWatcher = match notify::recommended_watcher(tx) {
-            Ok(w) => w,
-            Err(e) => {
-                log::error!("notify init failed: {e}");
-                return;
-            }
-        };
-
-        // Watch the parent directory — watching a non-existent file fails.
-        let parent = match config_path.parent() {
-            Some(p) => p.to_path_buf(),
-            None => {
-                log::error!("config path has no parent: {config_path:?}");
-                return;
-            }
-        };
-        if std::fs::create_dir_all(&parent).is_err() {
-            log::error!("could not create {parent:?}");
-            return;
-        }
-        if let Err(e) = watcher.watch(&parent, RecursiveMode::NonRecursive) {
-            log::error!("watcher.watch failed: {e}");
-            return;
-        }
-
+        let _watcher = watcher; // dropping it ends the watch
         let mut last_handled = Instant::now() - Duration::from_secs(3600);
         for res in rx {
             let Ok(event) = res else { continue };
@@ -97,14 +99,130 @@ pub fn spawn_config_watcher(app: AppHandle, state: Arc<AppState>, config_path: P
                     }
                     *guard = cfg;
                     drop(guard);
-                    if let Err(e) = app.emit("config-changed", ()) {
-                        log::warn!("emit config-changed failed: {e}");
-                    } else {
-                        log::info!("config reloaded from disk");
-                    }
+                    log::info!("config reloaded from disk");
+                    changed();
                 }
                 Err(e) => log::warn!("reload failed: {e}"),
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::{wait_until, Lab};
+    use crate::types::AppConfig;
+    use std::fs;
+    use std::os::unix::fs::MetadataExt;
+    use std::sync::Mutex;
+
+    const LONGER_THAN_THE_DEBOUNCE: Duration = Duration::from_millis(3 * DEBOUNCE_MS);
+
+    /// A config file with the project "shop", which procman has read and watches.
+    struct Watched {
+        lab: Lab,
+        state: Arc<AppState>,
+        /// The projects procman had each time it reported a change.
+        reported: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    fn projects(config: &AppConfig) -> Vec<String> {
+        config.projects.iter().map(|p| p.name.clone()).collect()
+    }
+
+    impl Watched {
+        fn new() -> Self {
+            let lab = Lab::new();
+            let mut config = lab.config(vec![]);
+            config.projects[0].name = "shop".into();
+            let state = Arc::new(lab.state(config));
+            let reported = Arc::default();
+            let watched = Self {
+                lab,
+                state,
+                reported,
+            };
+            watched.write("shop");
+            let (state, reported) = (Arc::clone(&watched.state), Arc::clone(&watched.reported));
+            spawn_config_watcher(Arc::clone(&watched.state), move || {
+                let now = projects(&state.config.blocking_lock());
+                reported.lock().unwrap().push(now);
+            });
+            watched
+        }
+
+        /// Another program writes a config with one project.
+        fn write(&self, project: &str) {
+            let mut config = self.lab.config(vec![]);
+            config.projects[0].name = project.into();
+            let yaml = serde_yaml::to_string(&config).unwrap();
+            fs::write(&self.state.config_path, yaml).unwrap();
+        }
+
+        fn remove(&self) {
+            fs::remove_file(&self.state.config_path).unwrap();
+        }
+
+        /// Any change in procman writes the whole file.
+        async fn change_the_theme(&self) {
+            let change = |config: &mut AppConfig| config.settings.theme = "dark".into();
+            self.state.mutate(change).await.unwrap();
+        }
+
+        fn on_disk(&self) -> Vec<String> {
+            let yaml = fs::read(&self.state.config_path).unwrap();
+            projects(&serde_yaml::from_slice(&yaml).unwrap())
+        }
+
+        fn reported(&self) -> Vec<Vec<String>> {
+            self.reported.lock().unwrap().clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn projects_are_not_lost_while_the_file_is_missing() {
+        let watched = Watched::new();
+
+        watched.remove();
+        tokio::time::sleep(LONGER_THAN_THE_DEBOUNCE).await;
+        watched.change_the_theme().await;
+
+        assert_eq!(watched.on_disk(), ["shop"]);
+        assert!(watched.reported().is_empty(), "{:?}", watched.reported());
+    }
+
+    #[tokio::test]
+    async fn a_file_that_was_missing_for_a_moment_is_read_when_it_is_back() {
+        let watched = Watched::new();
+
+        watched.remove();
+        tokio::time::sleep(Duration::from_millis(DEBOUNCE_MS / 2)).await;
+        watched.write("blog");
+
+        wait_until(|| watched.reported() == [["blog"]]).await;
+        assert_eq!(watched.reported(), [["blog"]]);
+        // Reading it is not a change that has to be read again.
+        let touched = || {
+            fs::metadata(&watched.state.config_path)
+                .unwrap()
+                .ctime_nsec()
+        };
+        let once = touched();
+        tokio::time::sleep(LONGER_THAN_THE_DEBOUNCE).await;
+        assert_eq!(touched(), once);
+    }
+
+    #[tokio::test]
+    async fn an_edit_is_reported_and_procmans_own_save_is_not() {
+        let watched = Watched::new();
+
+        watched.change_the_theme().await;
+        tokio::time::sleep(LONGER_THAN_THE_DEBOUNCE).await;
+        assert!(watched.reported().is_empty(), "{:?}", watched.reported());
+
+        watched.write("blog");
+        wait_until(|| watched.reported() == [["blog"]]).await;
+        assert_eq!(watched.reported(), [["blog"]]);
+    }
 }
