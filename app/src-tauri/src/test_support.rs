@@ -289,6 +289,10 @@ fn stand_in_server() {
     let Some(report) = std::env::var_os("STAND_IN_REPORT").map(PathBuf::from) else {
         return;
     };
+    std::thread::spawn(|| {
+        std::thread::sleep(STAND_IN_LIFETIME);
+        std::process::exit(0);
+    });
     let behind = std::env::var("STAND_IN_BEHIND").unwrap_or_default();
     let (layer, rest) = behind.split_once(' ').unwrap_or((&behind, ""));
     let mut inner = stand_in("stand_in_server");
@@ -317,6 +321,9 @@ fn stand_in_server() {
             command.args(inner.get_args());
             command.cwd(std::env::current_dir().unwrap());
             command.env("STAND_IN_BEHIND", rest);
+            // While its output is not read, macOS does not let a program in a terminal end.
+            let mut output = pty.master.try_clone_reader().unwrap();
+            std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
             pty.slave.spawn_command(command).unwrap().wait().unwrap();
         }
         // A command the user typed: an interactive shell gives each one a group of its own.
@@ -364,10 +371,6 @@ fn serve(report: &Path) {
     let partial = report.with_extension("partial");
     std::fs::write(&partial, format!("{} {port}", std::process::id())).unwrap();
     std::fs::rename(&partial, report).unwrap();
-    std::thread::spawn(|| {
-        std::thread::sleep(STAND_IN_LIFETIME);
-        std::process::exit(0);
-    });
     // Accept every connection: once the queue is full, a live server looks dead to `is_up`.
     for connection in listener.incoming() {
         drop(connection);
