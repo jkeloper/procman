@@ -77,9 +77,18 @@ impl Lab {
 
     /// What a page has heard about the scripts, in order.
     pub(crate) fn statuses(&self) -> Vec<String> {
-        let events = self.ui.reported("process://status");
-        let status = |event: &serde_json::Value| event["status"].as_str().unwrap().to_string();
-        events.iter().map(status).collect()
+        self.heard("process://status", "status")
+    }
+
+    /// What a page has heard about their stops, in order.
+    pub(crate) fn shutdown_phases(&self) -> Vec<String> {
+        self.heard("process://shutdown", "phase")
+    }
+
+    fn heard(&self, event: &str, field: &str) -> Vec<String> {
+        let events = self.ui.reported(event);
+        let value = |event: &serde_json::Value| event[field].as_str().unwrap().to_string();
+        events.iter().map(value).collect()
     }
 
     pub(crate) fn cwd(&self) -> Option<String> {

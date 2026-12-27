@@ -18,7 +18,6 @@ use crate::types::{
 use dashmap::{mapref::entry::Entry, DashMap};
 use rand::Rng;
 use serde::Serialize;
-use std::collections::HashSet;
 use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     Arc, Mutex,
@@ -174,8 +173,6 @@ struct Managed {
     command: String,
     log_buffer: Arc<Mutex<LogBuffer>>,
     killed_by_user: Arc<AtomicBool>,
-    /// What a stop has told to end: `pid` for the whole group, and daemons.
-    told: Arc<Mutex<HashSet<u32>>>,
     /// Set by the watcher task when child.wait() returns. kill() polls this.
     exited: Arc<AtomicBool>,
     /// What an automatic restart starts: the script as it was when this run
@@ -206,9 +203,9 @@ pub struct ProcessManager {
     /// second `procs.insert` overwrite (and orphan) the first, leaking a
     /// port-binding child `kill()` can never reach. Released via RAII.
     spawn_in_flight: Arc<DashMap<String, ()>>,
-    /// How many stops of a script are under way. The next start and quitting
-    /// wait for them: the run may be over, but not yet its daemons.
-    stops_in_flight: Arc<DashMap<String, u32>>,
+    /// Per-id "stop in progress" set. The next start and quitting wait for it:
+    /// the run may be over, but not yet its daemons.
+    stops_in_flight: Arc<DashMap<String, ()>>,
     /// Crashed scripts that wait for their automatic restart: script id →
     /// generation of the run that crashed, and its `restarts_as`. Removing the
     /// row cancels the restart. Only changed while the id is locked in `procs`,
@@ -218,32 +215,43 @@ pub struct ProcessManager {
     quitting: Arc<AtomicBool>,
 }
 
-/// RAII claim for `ProcessManager::spawn_in_flight`. Removing the id on drop
-/// guarantees the slot is released on every way out of a start (early `?`,
-/// error, or success).
-pub(crate) struct SpawnGuard {
+/// RAII claim for `ProcessManager::spawn_in_flight` and `stops_in_flight`.
+/// Removing the id on drop guarantees the slot is released on every way out
+/// (early `?`, error, or success).
+pub(crate) struct Claim {
     set: Arc<DashMap<String, ()>>,
     id: String,
 }
 
-impl Drop for SpawnGuard {
-    fn drop(&mut self) {
-        self.set.remove(&self.id);
+impl Claim {
+    fn attempt(set: &Arc<DashMap<String, ()>>, id: &str) -> Option<Self> {
+        // Check-then-insert under the DashMap shard lock.
+        match set.entry(id.to_string()) {
+            Entry::Occupied(_) => None,
+            Entry::Vacant(slot) => {
+                slot.insert(());
+                Some(Self {
+                    set: Arc::clone(set),
+                    id: id.to_string(),
+                })
+            }
+        }
+    }
+
+    /// Waits for whoever has it.
+    async fn next(set: &Arc<DashMap<String, ()>>, id: &str) -> Self {
+        loop {
+            if let Some(claim) = Self::attempt(set, id) {
+                return claim;
+            }
+            tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
+        }
     }
 }
 
-/// The same for `ProcessManager::stops_in_flight`.
-struct StopGuard {
-    stops: Arc<DashMap<String, u32>>,
-    id: String,
-}
-
-impl Drop for StopGuard {
+impl Drop for Claim {
     fn drop(&mut self) {
-        self.stops.remove_if_mut(&self.id, |_, stops| {
-            *stops -= 1;
-            *stops == 0
-        });
+        self.set.remove(&self.id);
     }
 }
 
@@ -314,36 +322,22 @@ impl ProcessManager {
 
     /// Claim the start of `id`. Until the claim is dropped nothing else starts
     /// this script, and quitting waits for it.
-    fn try_claim_start(&self, id: &str) -> Result<SpawnGuard, String> {
-        // Check-then-insert under the DashMap shard lock.
-        match self.spawn_in_flight.entry(id.to_string()) {
-            Entry::Occupied(_) => Err(format!("start already in progress: {id}")),
-            Entry::Vacant(slot) => {
-                slot.insert(());
-                Ok(SpawnGuard {
-                    set: Arc::clone(&self.spawn_in_flight),
-                    id: id.to_string(),
-                })
-            }
-        }
+    fn try_claim_start(&self, id: &str) -> Result<Claim, String> {
+        Claim::attempt(&self.spawn_in_flight, id)
+            .ok_or_else(|| format!("start already in progress: {id}"))
     }
 
     /// The same for a start that replaces whatever is there: it waits for one
     /// that is under way.
-    pub(crate) async fn claim_start(&self, id: &str) -> SpawnGuard {
-        loop {
-            if let Ok(claim) = self.try_claim_start(id) {
-                return claim;
-            }
-            tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
-        }
+    pub(crate) async fn claim_start(&self, id: &str) -> Claim {
+        Claim::next(&self.spawn_in_flight, id).await
     }
 
     /// End the run of `id` that is there. The caller has claimed the start of
     /// the next one. `restart_of`: see `spawn_inner`.
     pub(crate) async fn make_way(&self, id: &str, restart_of: Option<u64>) -> Result<(), String> {
         if self.procs.contains_key(id) {
-            // A start that is refused must not cut short a stop that is under way.
+            // A start that is refused must leave the run that is there alone.
             self.check_start(id, restart_of)?;
             // Ensure previous instance is fully exited before respawning (UNI-2).
             self.kill(id).await?;
@@ -352,8 +346,8 @@ impl ProcessManager {
         self.check_start(id, restart_of)
     }
 
-    /// Wait for the stops of `id` that are under way. Until then its daemon can
-    /// still have the port that the next run needs.
+    /// Wait for a stop of `id` that is under way. Until then its daemon can still
+    /// have the port that the next run needs.
     pub(crate) async fn stops_are_over(&self, id: &str) {
         while self.stops_in_flight.contains_key(id) {
             tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
@@ -419,7 +413,7 @@ impl ProcessManager {
     /// it `restarts_as`. The claim on the start is held until this returns.
     async fn spawn_inner(
         self,
-        _claim: SpawnGuard,
+        _claim: Claim,
         restarts_as: Arc<Mutex<Script>>,
         cwd: Option<String>,
         restart_count: Arc<AtomicU32>,
@@ -465,7 +459,6 @@ impl ProcessManager {
             command: command_line,
             log_buffer: Arc::clone(&log_buffer),
             killed_by_user: Arc::clone(&killed),
-            told: Arc::default(),
             exited: Arc::clone(&exited),
             restarts_as: Some(Arc::clone(&restarts_as)),
         };
@@ -764,26 +757,20 @@ impl ProcessManager {
 
     async fn stop(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
         let timeout_ms = clamp_shutdown_timeout_ms(timeout_ms);
-        *self.stops_in_flight.entry(id.to_string()).or_default() += 1;
-        let _under_way = StopGuard {
-            stops: Arc::clone(&self.stops_in_flight),
-            id: id.to_string(),
-        };
         // Locks the id: the watcher of a run that has just crashed either finds
         // the mark and does not restart it, or has put it in `restarts`.
         let run = match self.procs.entry(id.to_string()) {
             Entry::Occupied(run) => {
                 let run = run.get();
                 run.killed_by_user.store(true, Ordering::SeqCst);
-                let (exited, told) = (Arc::clone(&run.exited), Arc::clone(&run.told));
-                Some((run.pid, exited, run.generation, told))
+                Some((run.pid, Arc::clone(&run.exited), run.generation))
             }
             Entry::Vacant(_) => {
                 self.restarts.remove(id);
                 None
             }
         };
-        let Some((pid, exited_flag, generation, told)) = run else {
+        let Some((pid, exited_flag, generation)) = run else {
             emit_shutdown(
                 &self.app,
                 id,
@@ -794,6 +781,13 @@ impl ProcessManager {
             );
             return Ok(()); // Already gone — nothing to do.
         };
+        // One stop at a time: many programs take a second SIGTERM as "right now"
+        // and skip their clean-up, and this stop can have less time than the one
+        // that is under way.
+        let _under_way = Claim::next(&self.stops_in_flight, id).await;
+        if self.procs.get(id).map(|run| run.generation) != Some(generation) {
+            return Ok(()); // The other stop has ended it.
+        }
         emit_shutdown(
             &self.app,
             id,
@@ -834,12 +828,8 @@ impl ProcessManager {
             Vec::new()
         };
 
-        // Another stop can be under way. Do not repeat what it said: many programs
-        // take a second SIGTERM as "right now" and skip their clean-up.
-        let first_to_tell = |pid: u32| told.lock().unwrap().insert(pid);
-
         // SIGTERM the process group
-        if !exited_flag.load(Ordering::SeqCst) && first_to_tell(pid) {
+        if !exited_flag.load(Ordering::SeqCst) {
             unsafe {
                 libc::killpg(pid as i32, libc::SIGTERM);
             }
@@ -900,9 +890,7 @@ impl ProcessManager {
         // daemons, setsid'd children, etc.). They have not been told yet, and
         // get what is left of the time.
         for holder in &port_holders {
-            if first_to_tell(holder.pid) {
-                holder.signal(libc::SIGTERM);
-            }
+            holder.signal(libc::SIGTERM);
         }
         while elapsed < timeout_ms && port_holders.iter().any(|holder| holder.is_alive()) {
             tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
@@ -996,7 +984,6 @@ impl ProcessManager {
             command: String::new(),
             log_buffer: Arc::new(Mutex::new(LogBuffer::new(cap.max(100)))),
             killed_by_user: Arc::clone(&killed),
-            told: Arc::default(),
             exited: Arc::clone(&exited),
             // The user drives the terminal.
             restarts_as: None,
@@ -1229,12 +1216,13 @@ impl ProcessManager {
             stops.spawn(async move { pm.kill_with_timeout(&id, timeout_ms).await });
         }
         while stops.join_next().await.is_some() {}
-        // A start that was under way is refused, but it may have started its
-        // program already and has to end it before procman is gone. A stop that
-        // was under way may still have daemons to end.
-        let under_way = || !self.spawn_in_flight.is_empty() || !self.stops_in_flight.is_empty();
+        // A stop that was under way may still have daemons to end, and keeps to
+        // its own time. A start that was under way is refused, but it may have
+        // started its program already and has to end it before procman is gone.
         let mut waited = 0u64;
-        while waited < timeout_ms && under_way() {
+        while !self.stops_in_flight.is_empty()
+            || (waited < timeout_ms && !self.spawn_in_flight.is_empty())
+        {
             tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
             waited += KILL_POLL_INTERVAL_MS;
         }
@@ -1883,6 +1871,21 @@ mod tests {
         let (stopped, ()) = tokio::join!(lab.pm.kill("api"), ends);
         stopped.unwrap();
         generation
+    }
+
+    /// By then, the script can be running again.
+    #[tokio::test]
+    async fn a_stop_that_has_waited_for_another_one_is_not_shown() {
+        let lab = crate::test_support::Lab::new();
+        let script = lab.script("api", "sleep 30");
+        lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+
+        let stops = tokio::join!(lab.pm.kill("api"), lab.pm.kill("api"));
+
+        assert_eq!(stops, (Ok(()), Ok(())));
+        let phases = lab.shutdown_phases();
+        let begun = phases.iter().filter(|phase| *phase == "terminating");
+        assert_eq!(begun.count(), 1, "{phases:?}");
     }
 
     /// The page shows a script as running until it hears otherwise.
