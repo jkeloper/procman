@@ -5,6 +5,7 @@ use crate::commands::pty::PtyManager;
 use crate::config_store::ConfigStore;
 use crate::events::UiEvents;
 use crate::free_orphaned_ports;
+use crate::origin::Origin;
 use crate::quit::stop_all_scripts;
 use crate::state::AppState;
 use crate::test_support::{call_from_page, port, save_in_editor, server_command, wait_until, Lab};
@@ -101,6 +102,56 @@ async fn stopping_a_script_in_a_terminal_ends_the_daemon_it_detached() {
     assert!(daemon.goes_down().await, "the daemon came from this script");
 }
 
+/// A shell with job control gives each of its jobs a process group, as if it had been typed.
+#[tokio::test]
+async fn stopping_a_script_in_a_terminal_ends_what_a_shell_in_it_left_in_the_background() {
+    let lab = Lab::new();
+    let server = server_command(&lab.report("server"), "");
+    let web = lab.script("web", &format!("bash -c \"set -m; {server} &\"; sleep 30"));
+    let state = lab.state(lab.config(vec![web]));
+    start_in_terminal(&lab, &state, "web").await.unwrap();
+    let server = lab.server("server").await;
+
+    lab.pm.kill("web").await.unwrap();
+
+    assert!(server.goes_down().await, "the script started it");
+}
+
+/// Such a helper looks like something that the user started in a Gradle daemon.
+#[tokio::test]
+async fn stopping_a_script_ends_its_daemon_with_a_helper_that_gets_few_variables() {
+    let lab = Lab::new();
+    let extra = "STAND_IN_BEHIND=daemon STAND_IN_ALSO_RUNS=helper";
+    let detach = server_command(&lab.report("daemon"), extra);
+    let web = lab.script("web", &format!("{detach}; sleep 30"));
+    lab.pm.spawn(&web, lab.cwd()).await.unwrap();
+    let daemon = lab.server("daemon").await;
+
+    lab.pm.kill("web").await.unwrap();
+
+    assert!(daemon.goes_down().await, "the daemon came from this script");
+}
+
+/// A Gradle daemon outlives procman, and then runs the script for the next one.
+#[tokio::test]
+async fn stopping_a_script_ends_its_daemon_that_an_earlier_procman_started() {
+    let lab = Lab::new();
+    let (_, note) = Origin::env_for("api");
+    let extra = format!(
+        "PROCMAN_STARTED_BY=1:1:api STAND_IN_BEHIND=daemon \
+         STAND_IN_ALSO_RUNS=server STAND_IN_ITS_NOTE={note}"
+    );
+    let daemon = server_command(&lab.report("daemon"), &extra);
+    let api = lab.script("api", &format!("{daemon}; sleep 30"));
+    lab.pm.spawn(&api, lab.cwd()).await.unwrap();
+    let (daemon, server) = (lab.server("daemon").await, lab.server("server").await);
+
+    lab.pm.kill("api").await.unwrap();
+
+    assert!(server.goes_down().await, "this run started it");
+    assert!(daemon.goes_down().await, "it serves this script only");
+}
+
 /// For example the shared adb server, which moves to "/".
 #[tokio::test]
 async fn stopping_a_script_leaves_a_shared_tool_it_woke_up_running() {
@@ -119,9 +170,13 @@ async fn stopping_a_script_leaves_a_shared_tool_it_woke_up_running() {
 /// the user starts with `./gradlew` in a terminal.
 #[tokio::test]
 async fn stopping_a_script_leaves_its_daemon_running_while_it_serves_somebody_else() {
-    for other in ["worker", "by-hand"] {
+    let (_, note) = Origin::env_for("worker");
+    for (other, note) in [
+        ("worker", format!("STAND_IN_ITS_NOTE={note}")),
+        ("by-hand", String::new()),
+    ] {
         let lab = Lab::new();
-        let extra = format!("STAND_IN_BEHIND=daemon STAND_IN_ALSO_FOR={other}");
+        let extra = format!("STAND_IN_BEHIND=daemon STAND_IN_ALSO_RUNS={other} {note}");
         let daemon = server_command(&lab.report("daemon"), &extra);
         let api = lab.script("api", &format!("{daemon}; sleep 30"));
         lab.pm.spawn(&api, lab.cwd()).await.unwrap();
@@ -134,9 +189,35 @@ async fn stopping_a_script_leaves_its_daemon_running_while_it_serves_somebody_el
     }
 }
 
-/// What the user types may be the server itself, or a tool that gives its server a terminal
-/// (Turborepo, Nx) or a session (Playwright, Firebase) of its own.
-const TYPED: [&str; 3] = ["typed", "typed terminal", "typed detached"];
+/// Two procmans can run the same project, which has one Gradle daemon.
+#[tokio::test]
+async fn stopping_a_script_leaves_its_daemon_running_while_it_serves_another_procman() {
+    let lab = Lab::new();
+    let save_note = "echo $PROCMAN_STARTED_BY > note;";
+    let (_other, _) = lab.start_other_procman_as("api", save_note).await;
+    let extra = "STAND_IN_BEHIND=daemon STAND_IN_ALSO_RUNS=theirs STAND_IN_ITS_NOTE=$(cat note)";
+    let daemon = server_command(&lab.report("daemon"), extra);
+    let api = lab.script("api", &format!("{daemon}; sleep 30"));
+    lab.pm.spawn(&api, lab.cwd()).await.unwrap();
+    let (daemon, theirs) = (lab.server("daemon").await, lab.server("theirs").await);
+
+    lab.pm.kill("api").await.unwrap();
+
+    assert!(theirs.stays_up().await, "the other procman still runs it");
+    assert!(daemon.is_up(), "the other procman's server runs in it");
+}
+
+/// What the user types may be the server itself, in the background too, or a tool that gives its
+/// server a terminal (Turborepo, Nx), a session (Playwright, Firebase) or a process group (air) of
+/// its own.
+const TYPED: [&str; 6] = [
+    "typed",
+    "typed-behind",
+    "typed-and-left",
+    "typed terminal",
+    "typed detached",
+    "typed watched",
+];
 
 /// Editors and tmux hand the environment they were started with on to their terminals.
 #[tokio::test]
@@ -155,11 +236,36 @@ async fn stopping_a_script_leaves_a_server_running_that_the_user_started_in_its_
     }
 }
 
+/// Unlike a Gradle daemon, they need no port for that.
+#[tokio::test]
+async fn stopping_a_script_leaves_a_server_running_that_an_app_it_opened_runs_for_the_user() {
+    for opened in ["daemon", "opened"] {
+        let lab = Lab::new();
+        let extra = format!("STAND_IN_BEHIND='{opened} asked'");
+        let app = server_command(&lab.report("by-hand"), &extra);
+        let web = lab.script("web", &format!("{app}; sleep 30"));
+        lab.pm.spawn(&web, lab.cwd()).await.unwrap();
+        let by_hand = lab.server("by-hand").await;
+
+        lab.pm.kill("web").await.unwrap();
+
+        assert!(by_hand.stays_up().await, "{opened}: not procman's server");
+    }
+}
+
 /// `overmind start` and `tmux new -d 'pnpm dev'` give it a terminal. There, Turborepo starts it
-/// without the variable, and nginx overwrites the variable.
+/// without the variable, and nginx overwrites the variable. A script can also detach Turborepo.
 #[tokio::test]
 async fn stopping_a_script_ends_a_server_that_a_daemon_runs_for_it() {
-    for behind in ["terminal", "terminal runner", "terminal titled"] {
+    for behind in [
+        "terminal",
+        "terminal runner",
+        "terminal titled",
+        "terminal shell titled",
+        "terminal watched",
+        "terminal watched runner",
+        "runner",
+    ] {
         let lab = Lab::new();
         let extra = format!("STAND_IN_BEHIND='daemon {behind}'");
         let tmux = server_command(&lab.report("pane"), &extra);
@@ -263,19 +369,22 @@ async fn starting_procman_ends_what_a_killed_procman_left_behind() {
     assert!(server.goes_down().await, "the port must be free again");
 }
 
-/// Turborepo hands on only the variables it knows, so the server has no proof of its own.
+/// Turborepo hands on only the variables it knows, so the server has no proof of its own. Such a
+/// tool can also be a server itself.
 #[tokio::test]
 async fn starting_procman_ends_a_left_behind_server_whose_parent_has_the_proof() {
-    let lab = Lab::new();
-    let extra = "mkdir -p apps/web && cd apps/web && STAND_IN_BEHIND=runner";
-    let (procman, server) = lab.start_other_procman_as("web", extra).await;
-    unsafe { libc::kill(procman as i32, libc::SIGKILL) };
-    let mut web = lab.script("web", "turbo run dev");
-    web.ports = vec![port(server.port)];
+    for behind in ["runner", "daemon runner", "detached asked"] {
+        let lab = Lab::new();
+        let extra = format!("mkdir -p apps/web && cd apps/web && STAND_IN_BEHIND='{behind}'");
+        let (procman, server) = lab.start_other_procman_as("web", &extra).await;
+        unsafe { libc::kill(procman as i32, libc::SIGKILL) };
+        let mut web = lab.script("web", "turbo run dev");
+        web.ports = vec![port(server.port)];
 
-    free_orphaned_ports(&["web".into()], &lab.config(vec![web])).await;
+        free_orphaned_ports(&["web".into()], &lab.config(vec![web])).await;
 
-    assert!(server.goes_down().await, "the port must be free again");
+        assert!(server.goes_down().await, "{behind}: the port must be free");
+    }
 }
 
 /// Opened from the Dock, procman has no LANG, and `lsof` then writes such a name as escapes.
@@ -314,7 +423,7 @@ async fn starting_procman_leaves_a_server_running_that_the_user_started_in_its_e
 #[tokio::test]
 async fn starting_procman_leaves_a_server_running_that_a_daemon_of_a_script_runs_for_the_user() {
     let lab = Lab::new();
-    let extra = "STAND_IN_BEHIND=daemon STAND_IN_ALSO_FOR=by-hand";
+    let extra = "STAND_IN_BEHIND=daemon STAND_IN_ALSO_RUNS=by-hand";
     let (procman, _daemon) = lab.start_other_procman_as("web", extra).await;
     let by_hand = lab.server("by-hand").await;
     unsafe { libc::kill(procman as i32, libc::SIGKILL) };

@@ -11,7 +11,8 @@ use crate::runtime_state::RuntimeStore;
 use crate::state::AppState;
 use crate::types::{AppConfig, PortSpec, Project, Script};
 use std::net::{TcpListener, TcpStream};
-use std::os::unix::process::CommandExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::process::{parent_id, CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
@@ -342,13 +343,26 @@ fn stand_in_server() {
             if layer == "runner" {
                 inner.env_remove("PROCMAN_STARTED_BY");
             }
+            // They have sockets as well, but nobody can ask them for something.
+            let _sockets = UnixStream::pair().unwrap();
             let mut inner = inner.spawn().unwrap();
             if layer != "daemon" {
                 inner.wait().unwrap();
             }
         }
+        // An app that `open` starts is adopted, too, but shares one session with all other apps.
+        "opened" => {
+            inner.process_group(0).spawn().unwrap();
+        }
+        // pm2 and VS Code give what they run the environment of whoever asked for it.
+        "asked" => {
+            let _requests = socket_file();
+            inner.env_remove("PROCMAN_STARTED_BY");
+            inner.spawn().unwrap().wait().unwrap();
+        }
         // An editor, tmux or overmind: a terminal that has the environment of its opener.
         "terminal" => {
+            let _requests = socket_file();
             let pty = portable_pty::native_pty_system();
             let pty = pty.openpty(portable_pty::PtySize::default()).unwrap();
             let mut command = portable_pty::CommandBuilder::new(inner.get_program());
@@ -360,8 +374,31 @@ fn stand_in_server() {
             std::thread::spawn(move || std::io::copy(&mut output, &mut std::io::sink()));
             pty.slave.spawn_command(command).unwrap().wait().unwrap();
         }
-        // A command the user typed: an interactive shell gives each one a group of its own.
-        "typed" => {
+        // The environment of Apple's shell is hidden, but this argument looks like a part of it.
+        "shell" => {
+            let mut shell = Command::new("/bin/sh");
+            shell.args(["-c", r#"PATH=$PATH:bin; "$0" "$@"; true"#]);
+            shell.arg(inner.get_program()).args(inner.get_args());
+            panic!("{}", shell.env("STAND_IN_BEHIND", rest).exec());
+        }
+        // A command the user typed. An interactive shell gives each one a group of its own.
+        "typed" | "typed-behind" | "typed-and-left" => {
+            let typed = match layer {
+                "typed" => r#""$0" "$@"; true"#,
+                "typed-behind" => r#"("$0" "$@" &)"#,
+                _ => r#""$0" "$@" &!"#,
+            };
+            let mut shell = Command::new("/bin/zsh");
+            shell.args(["-f", "-i", "-c", typed]);
+            shell.arg(inner.get_program()).args(inner.get_args());
+            shell.env("STAND_IN_BEHIND", rest).status().unwrap();
+            // The shell was one inside another, and the terminal stays open.
+            while layer != "typed" && !has_ended(&report) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        // air and watchexec do that as well, to be able to restart it.
+        "watched" => {
             inner.process_group(0).spawn().unwrap().wait().unwrap();
         }
         // nginx, PostgreSQL and Redis write their title over their environment.
@@ -369,8 +406,26 @@ fn stand_in_server() {
             std::env::vars_os().for_each(|(name, _)| overwrite(&name));
             serve(&report)
         }
+        // Runs for a server, and listens to nobody itself.
+        "helper" => {
+            while parent_id() != 1 {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
         _ => serve(&report),
     }
+}
+
+/// Whether a server has come up and gone again.
+fn has_ended(report: &Path) -> bool {
+    let report = std::fs::read_to_string(report).unwrap_or_default();
+    let pid = report.split_once(' ').and_then(|(pid, _)| pid.parse().ok());
+    pid.is_some_and(|pid| unsafe { libc::kill(pid, 0) } != 0)
+}
+
+/// Where other programs can ask this one for something.
+fn socket_file() -> UnixListener {
+    UnixListener::bind(format!("{}.sock", std::process::id())).unwrap()
 }
 
 /// Clear a variable where the process got it from its parent, which is where others read it.
@@ -385,22 +440,26 @@ fn overwrite(name: &std::ffi::OsStr) {
 
 #[allow(clippy::zombie_processes)] // the other server ends together with this one
 fn serve(report: &Path) {
-    // Like many servers, it has a child that has ended and that it has not asked for yet.
-    Command::new("/usr/bin/true").spawn().unwrap();
+    // Like many servers, it has a child that has ended and that it has not asked for yet, and a
+    // helper that this child has left behind.
+    let mut helper = Command::new("/bin/sh");
+    helper.args(["-c", "sleep 5 >/dev/null 2>&1 &"]);
+    helper.spawn().unwrap();
     // A Gradle daemon runs the servers of other scripts, too, and those that the user starts by
     // hand, each with the environment of whoever asked for it.
-    if let Ok(id) = std::env::var("STAND_IN_ALSO_FOR") {
-        let note = std::env::var("PROCMAN_STARTED_BY").unwrap();
-        let (procman, _) = note.rsplit_once(':').unwrap();
+    if let Ok(name) = std::env::var("STAND_IN_ALSO_RUNS") {
         let mut other = stand_in("stand_in_server");
-        other.env_remove("STAND_IN_ALSO_FOR").env(
+        other.env_remove("STAND_IN_ALSO_RUNS").env(
             "STAND_IN_REPORT",
-            report.with_file_name(format!("{id}.report")),
+            report.with_file_name(format!("{name}.report")),
         );
-        match id.as_str() {
-            "by-hand" => other.env_remove("PROCMAN_STARTED_BY"),
-            _ => other.env("PROCMAN_STARTED_BY", format!("{procman}:{id}")),
+        match std::env::var("STAND_IN_ITS_NOTE") {
+            Ok(note) => other.env("PROCMAN_STARTED_BY", note),
+            Err(_) => other.env_remove("PROCMAN_STARTED_BY"),
         };
+        if name == "helper" {
+            other.env("STAND_IN_BEHIND", "helper");
+        }
         other.spawn().unwrap();
     }
     if std::env::var_os("STAND_IN_CLEANS_UP").is_some() {
