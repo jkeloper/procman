@@ -31,6 +31,7 @@ const projects: Project[] = [
 const reason = 'port :6379 is already used by pid 4711 (redis-server)';
 let webIsUp: Promise<void>;
 let listIsEmpty: Promise<void>;
+const sent = () => invoke.mock.calls.map(([command, args]) => [command, args?.scriptId]);
 
 beforeEach(() => {
   webIsUp = Promise.resolve();
@@ -97,7 +98,6 @@ it('the last session starts once, with an empty list, and each refusal is shown 
   );
   const start = await screen.findByText('Start all (2)');
   invoke.mockClear();
-  const sent = () => invoke.mock.calls.map(([command, args]) => [command, args?.scriptId]);
 
   // The buttons are still there while the dialog closes.
   await act(async () => {
@@ -114,4 +114,25 @@ it('the last session starts once, with an empty list, and each refusal is shown 
     ['spawn_process', 'redis'],
   ]);
   expect(screen.getByText(`shop/redis: ${reason}`)).toBeInTheDocument();
+});
+
+it.each([
+  ['"Not now"', () => fireEvent.click(screen.getByText('Not now'))],
+  ['Escape', () => fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })],
+])('%s starts nothing, even if "Start all" is clicked while the dialog closes', async (_, decline) => {
+  render(
+    <ToastProvider>
+      <RestorePrompt projects={projects} />
+    </ToastProvider>,
+  );
+  const start = await screen.findByText('Start all (2)');
+  invoke.mockClear();
+
+  await act(async () => {
+    decline();
+    fireEvent.click(start);
+  });
+
+  expect(screen.queryByRole('dialog')).toBeNull();
+  expect(sent()).toEqual([['clear_last_running', undefined]]);
 });
