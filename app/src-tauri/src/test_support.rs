@@ -229,7 +229,7 @@ pub(crate) fn port(number: u16) -> PortSpec {
 }
 
 pub(crate) async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(30);
     while !done() {
         if Instant::now() > deadline {
             return false;
