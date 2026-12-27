@@ -212,6 +212,73 @@ async fn quitting_gives_a_script_in_a_terminal_the_configured_time_to_finish() {
     assert!(lab.has("cleaned-up"), "the script was cut off");
 }
 
+/// `a & wait`, `a | b` and `./run.sh` are led by a shell that ends as soon as it is told to stop.
+fn behind_a_shell(program: &str) -> String {
+    format!("( {program} ) & wait")
+}
+
+#[tokio::test]
+async fn quitting_waits_for_a_program_whose_shell_ends_first() {
+    let lab = Lab::new();
+    let program = runs_until_stopped("db", SLOW_CLEAN_UP);
+    let script = lab.script("db", &behind_a_shell(&program));
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    assert!(wait_until(|| lab.has("db.ready")).await);
+    let mut config = lab.config(vec![script]);
+    config.settings.shutdown_timeout_ms = 5000;
+
+    stop_all_scripts(&lab.state(config), &lab.pm).await;
+
+    assert!(lab.has("cleaned-up"), "procman did not wait for it");
+}
+
+/// Touches `alive` over and over and cannot be told to stop. Ends by itself after some 20 s.
+const DEAF: &str = "trap '' TERM HUP; for i in {1..400}; do touch alive; sleep 0.05; done";
+
+/// Nobody would end it later: procman does not list it any more.
+#[tokio::test]
+async fn quitting_ends_a_program_that_ignores_the_signal_after_its_shell_has_ended() {
+    for in_terminal in [false, true] {
+        let lab = Lab::new();
+        let script = lab.script("worker", &behind_a_shell(DEAF));
+        let state = lab.state(lab.config(vec![script.clone()]));
+        if in_terminal {
+            start_in_terminal(&lab, &state, "worker").await.unwrap();
+        } else {
+            lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+        }
+        assert!(wait_until(|| lab.has("alive")).await);
+
+        stop_all_scripts(&state, &lab.pm).await;
+
+        std::fs::remove_file(lab.dir.path().join("alive")).unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!lab.has("alive"), "left behind, in_terminal: {in_terminal}");
+    }
+}
+
+/// Refusing the start must not cut the stop short.
+#[tokio::test]
+async fn a_start_while_quitting_does_not_take_time_away_from_the_script() {
+    let lab = Lab::new();
+    let clean_up = r#"trap "" TERM; sleep 3; touch cleaned-up"#;
+    let script = lab.script("db", &runs_until_stopped("db", clean_up));
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    assert!(wait_until(|| lab.has("db.ready")).await);
+    let mut config = lab.config(vec![script.clone()]);
+    config.settings.shutdown_timeout_ms = 5000;
+    let state = lab.state(config);
+
+    let start = async {
+        assert!(wait_until(|| lab.has("db.stopping")).await);
+        lab.pm.spawn(&script, lab.cwd()).await
+    };
+    let ((), started) = tokio::join!(stop_all_scripts(&state, &lab.pm), start);
+
+    assert!(started.is_err());
+    assert!(lab.has("cleaned-up"), "the script was cut off");
+}
+
 /// One after the other would add up the stop times and hold up a log-out.
 #[tokio::test]
 async fn quitting_stops_all_scripts_at_the_same_time() {
