@@ -170,11 +170,14 @@ impl PtyManager {
             .await
             .ok_or_else(|| format!("script not found: {project_id}/{script_id}"))?;
         // portable-pty would run the command in the home folder instead.
-        if !std::path::Path::new(&cwd).is_dir() {
-            return Err(format!("project folder not found: {cwd}"));
-        }
+        let folder_is_there = || match std::path::Path::new(&cwd).is_dir() {
+            true => Ok(()),
+            false => Err(format!("project folder not found: {cwd}")),
+        };
+        folder_is_there()?;
         // Before the new run starts: the one that is there may have the port that it needs.
         pm.make_way(&script_id, None).await?;
+        folder_is_there()?;
         let command_line = command_line_for_script(&script, Some(&cwd));
         let pty_system = native_pty_system();
         let pair = pty_system
@@ -191,7 +194,7 @@ impl PtyManager {
 
         let mut cmd = CommandBuilder::new("/bin/zsh");
         cmd.args(["-l", "-c", &command_line]);
-        cmd.cwd(cwd);
+        cmd.cwd(&cwd);
         for (name, value) in script_env(&script_id) {
             cmd.env(name, value);
         }
