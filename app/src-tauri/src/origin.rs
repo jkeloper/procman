@@ -126,17 +126,19 @@ fn is_shell_job(pid: u32) -> bool {
     let (procman, session) = (std::process::id(), session_of(pid));
     let in_procmans_terminal =
         session == session_of(procman) || parent_of(session) == Some(procman);
-    // Terminals themselves and tools that restart a server, such as air, make groups as well. If
-    // whoever made it is gone, it may have been a shell.
+    // The first group of a session comes with it. Tools that restart a server, such as air, make
+    // groups as well. If whoever made one is gone, it may have been a shell.
     let made_by_a_shell = |group| {
-        parent_of(group).is_none_or(|parent| parent == 1 || has_job_control(parent) != Some(false))
+        let maker = parent_of(group).filter(|maker| *maker != 1);
+        group != session && maker.and_then(ignores_ctrl_z).unwrap_or(true)
     };
     info.e_tdev != NO_TERMINAL && !in_procmans_terminal && made_by_a_shell(info.pbi_pgid)
 }
 
-/// Whether a process is a shell that takes its terminal back from the commands it runs. The system
-/// stops whoever does that, unless it ignores SIGTTOU.
-fn has_job_control(pid: u32) -> Option<bool> {
+/// Interactive shells do, because it is to stop only what they run (measured: zsh, bash, sh, dash
+/// and tcsh; ksh handles it). SIGTTOU, which they ignore too, tells nothing: tmux hands that on to
+/// whatever it runs.
+fn ignores_ctrl_z(pid: u32) -> Option<bool> {
     // The libc crate lacks `struct kinfo_proc` from macOS's sys/sysctl.h. It has 648 bytes, with
     // the ignored signals (`kp_proc.p_sigignore`) in the four from 232 on.
     let mib = [
@@ -147,7 +149,7 @@ fn has_job_control(pid: u32) -> Option<bool> {
     ];
     let info = sysctl(mib, 648)?;
     let ignored = u32::from_ne_bytes(*info.get(232..)?.first_chunk()?);
-    Some(ignored & (1 << (libc::SIGTTOU - 1)) != 0)
+    Some(ignored & (1 << (libc::SIGTSTP - 1)) != 0)
 }
 
 /// Whether anybody can ask a process for something: it has left whoever started it, and listens on
