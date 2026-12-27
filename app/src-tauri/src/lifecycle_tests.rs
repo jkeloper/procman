@@ -804,18 +804,21 @@ async fn turning_auto_restart_off_cancels_the_restart_that_is_waiting() {
 
 /// Save another auto-restart setting for a script while it runs. After that it crashes, each time
 /// it is started. Returns how often it was started when procman has given it up.
-async fn starts_after_saving(before: Option<AutoRestartPolicy>, now: serde_json::Value) -> usize {
+async fn starts_after_saving(
+    before: (bool, Option<AutoRestartPolicy>),
+    now: serde_json::Value,
+) -> usize {
     let lab = Lab::new();
     let mut script = crashes(&lab, 99);
     script.command = format!(
         "until [ -e crash ]; do sleep 0.05; done; {}",
         script.command
     );
-    script.auto_restart_policy = before;
+    (script.auto_restart, script.auto_restart_policy) = before;
     let state = Arc::new(lab.state(lab.config(vec![script.clone()])));
     lab.pm.spawn(&script, lab.cwd()).await.unwrap();
 
-    save_in_editor(&lab, &state, "api", json!({ "autoRestartPolicy": now }));
+    save_in_editor(&lab, &state, "api", now);
     std::fs::write(lab.dir.path().join("crash"), "").unwrap();
 
     starts_before_giving_up(&lab).await
@@ -830,11 +833,13 @@ async fn starts_before_giving_up(lab: &Lab) -> usize {
 #[tokio::test]
 async fn turning_auto_restart_on_or_off_counts_for_the_script_that_is_running() {
     let twice = json!({ "enabled": true, "max_retries": 2, "backoff_ms": 250, "jitter_ms": 0 });
-    let (off, on) = tokio::join!(
-        starts_after_saving(Some(AutoRestartPolicy::default()), json!(null)),
-        starts_after_saving(None, twice)
+    let policy = Some(AutoRestartPolicy::default());
+    let starts = tokio::join!(
+        starts_after_saving((true, None), json!({ "autoRestart": false })),
+        starts_after_saving((false, policy), json!({ "autoRestartPolicy": null })),
+        starts_after_saving((false, None), json!({ "autoRestartPolicy": twice })),
     );
-    assert_eq!((off, on), (1, 3));
+    assert_eq!(starts, (1, 1, 3));
 }
 
 /// A script that crashes at once waits most of the time.
