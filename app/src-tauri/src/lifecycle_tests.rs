@@ -767,6 +767,20 @@ async fn a_running_script_that_is_stopped_has_not_crashed() {
     assert_eq!(starts(&lab), 1);
 }
 
+/// Or a build would run over and over.
+#[tokio::test]
+async fn a_script_that_has_done_its_work_is_not_restarted() {
+    let lab = Lab::new();
+    let mut build = crashes(&lab, 99);
+    build.command = "echo start >> starts".into();
+
+    lab.pm.spawn(&build, lab.cwd()).await.unwrap();
+
+    assert!(wait_until(|| starts(&lab) == 1 && !lab.pm.is_live("api")).await);
+    past_the_backoff().await;
+    assert_eq!(starts(&lab), 1);
+}
+
 /// How often a script starts that crashes and, while it waits for its restart, is stopped by
 /// `command`.
 async fn starts_despite(command: &str, args: serde_json::Value) -> usize {
