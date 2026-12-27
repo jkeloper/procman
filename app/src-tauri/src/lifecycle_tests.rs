@@ -1296,6 +1296,31 @@ async fn restarting_opening_a_terminal_and_quitting_wait_for_a_start_that_is_und
     assert!(waits_for_a_start(&lab, quit).await, "quit");
 }
 
+/// It looks idle meanwhile, for example after "Start all" in the restore dialog.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_script_that_is_started_again_while_it_waits_for_another_one_starts_once() {
+    let lab = Arc::new(Lab::new());
+    let db = lab.script("db", "sleep 30");
+    let mut api = lab.script("api", "sleep 30");
+    api.depends_on = vec![db.id.clone()];
+    let state = Arc::new(lab.state(lab.config(vec![db.clone(), api])));
+    let start = || {
+        let (page, state) = (Arc::clone(&lab), Arc::clone(&state));
+        let api = json!({ "projectId": "lab", "scriptId": "api" });
+        tokio::task::spawn_blocking(move || call_from_page(&page, &state, "spawn_process", api))
+    };
+
+    // Each looks at the other script every 0.5 s, and here not at the same time.
+    let first = start();
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    let second = start();
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert!(!lab.pm.is_live("api"), "what it needs is not there yet");
+    lab.pm.spawn(&db, lab.cwd()).await.unwrap();
+
+    assert_eq!(first.await.unwrap(), second.await.unwrap(), "the same run");
+}
+
 /// For example by a double click. The second one waits, and then finds the first.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_terminal_that_is_opened_twice_at_once_is_one_terminal() {
