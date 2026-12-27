@@ -72,6 +72,7 @@ export function RestorePrompt({ projects }: Props) {
   }, [projects]);
 
   async function restoreAll() {
+    setOpen(false);
     // Clear before spawning so transient status events don't re-add the
     // same set. Each successful spawn will re-mark itself via useProcessStatus.
     await invoke('clear_last_running').catch(() => {});
@@ -80,15 +81,11 @@ export function RestorePrompt({ projects }: Props) {
     // backend gates each spawn on its deps' readiness independently — so a
     // dependent that needs a 30s readiness wait no longer stalls every other
     // independent script behind it.
-    const results = await Promise.allSettled(
-      items.map((it) => api.spawnProcess(it.projectId, it.scriptId)),
-    );
-    results.forEach((r, i) => {
-      if (r.status === 'rejected') {
-        toast.error(`${items[i].label}: ${r.reason?.message ?? r.reason}`);
-      }
-    });
-    setOpen(false);
+    for (const it of items) {
+      api
+        .spawnProcess(it.projectId, it.scriptId)
+        .catch((e) => toast.error(`${it.label}: ${e?.message ?? e}`));
+    }
   }
 
   async function dismiss() {
