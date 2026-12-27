@@ -206,6 +206,9 @@ pub struct ProcessManager {
     /// second `procs.insert` overwrite (and orphan) the first, leaking a
     /// port-binding child `kill()` can never reach. Released via RAII.
     spawn_in_flight: Arc<DashMap<String, ()>>,
+    /// How many stops of a script are under way. The next start and quitting
+    /// wait for them: the run may be over, but not yet its daemons.
+    stops_in_flight: Arc<DashMap<String, u32>>,
     /// Crashed scripts that wait for their automatic restart: script id →
     /// generation of the run that crashed, and its `restarts_as`. Removing the
     /// row cancels the restart. Only changed while the id is locked in `procs`,
@@ -229,6 +232,21 @@ impl Drop for SpawnGuard {
     }
 }
 
+/// The same for `ProcessManager::stops_in_flight`. A stop can also break off.
+struct StopGuard {
+    stops: Arc<DashMap<String, u32>>,
+    id: String,
+}
+
+impl Drop for StopGuard {
+    fn drop(&mut self) {
+        self.stops.remove_if_mut(&self.id, |_, stops| {
+            *stops -= 1;
+            *stops == 0
+        });
+    }
+}
+
 impl ProcessManager {
     pub fn new(app: UiEvents, runtime_store: Arc<RuntimeStore>) -> Self {
         Self {
@@ -239,6 +257,7 @@ impl ProcessManager {
             app,
             runtime_store,
             spawn_in_flight: Arc::new(DashMap::new()),
+            stops_in_flight: Arc::new(DashMap::new()),
             restarts: Arc::new(DashMap::new()),
             quitting: Arc::new(AtomicBool::new(false)),
         }
@@ -328,6 +347,9 @@ impl ProcessManager {
             self.check_start(id, restart_of)?;
             // Ensure previous instance is fully exited before respawning (UNI-2).
             self.kill(id).await?;
+        }
+        while self.stops_in_flight.contains_key(id) {
+            tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
         }
         self.check_start(id, restart_of)
     }
@@ -728,6 +750,11 @@ impl ProcessManager {
 
     pub async fn kill_with_timeout(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
         let timeout_ms = clamp_shutdown_timeout_ms(timeout_ms);
+        *self.stops_in_flight.entry(id.to_string()).or_default() += 1;
+        let _under_way = StopGuard {
+            stops: Arc::clone(&self.stops_in_flight),
+            id: id.to_string(),
+        };
         // Locks the id: the watcher of a run that has just crashed either finds
         // the mark and does not restart it, or has put it in `restarts`.
         let run = match self.procs.entry(id.to_string()) {
@@ -1190,9 +1217,11 @@ impl ProcessManager {
         }
         while stops.join_next().await.is_some() {}
         // A start that was under way is refused, but it may have started its
-        // program already and has to end it before procman is gone.
+        // program already and has to end it before procman is gone. A stop that
+        // was under way may still have daemons to end.
+        let under_way = || !self.spawn_in_flight.is_empty() || !self.stops_in_flight.is_empty();
         let mut waited = 0u64;
-        while waited < timeout_ms && !self.spawn_in_flight.is_empty() {
+        while waited < timeout_ms && under_way() {
             tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
             waited += KILL_POLL_INTERVAL_MS;
         }
