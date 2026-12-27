@@ -204,10 +204,10 @@ pub struct ProcessManager {
     /// port-binding child `kill()` can never reach. Released via RAII.
     spawn_in_flight: Arc<DashMap<String, ()>>,
     /// Crashed scripts that wait for their automatic restart: script id →
-    /// generation of the run that crashed. Removing the row cancels the
-    /// restart. Only changed while the id is locked in `procs`, so a script
-    /// that is being restarted is always in one of the two maps.
-    restarts: Arc<DashMap<String, u64>>,
+    /// generation of the run that crashed, and its `restarts_as`. Removing the
+    /// row cancels the restart. Only changed while the id is locked in `procs`,
+    /// so a script that is being restarted is always in one of the two maps.
+    restarts: Arc<DashMap<String, (u64, Arc<Mutex<Script>>)>>,
     /// Set once procman stops everything to quit.
     quitting: Arc<AtomicBool>,
 }
@@ -284,8 +284,9 @@ impl ProcessManager {
 
     pub async fn spawn(&self, script: &Script, cwd: Option<String>) -> Result<u32, String> {
         let claim = self.try_claim_start(&script.id)?;
+        let script = Arc::new(Mutex::new(script.clone()));
         self.clone()
-            .spawn_inner(claim, script.clone(), cwd, Arc::default(), None)
+            .spawn_inner(claim, script, cwd, Arc::default(), None)
             .await
     }
 
@@ -333,7 +334,7 @@ impl ProcessManager {
         if self.quitting.load(Ordering::SeqCst) {
             return Err("procman is quitting".into());
         }
-        if restart_of.is_some() && self.restarts.get(id).map(|due| *due) != restart_of {
+        if restart_of.is_some() && self.restarts.get(id).map(|due| due.0) != restart_of {
             return Err(format!("the restart was cancelled: {id}"));
         }
         Ok(())
@@ -359,34 +360,41 @@ impl ProcessManager {
     }
 
     /// The auto-restart setting of `script` was saved. It also counts for the
-    /// run that is there, and cancels the restart that a crashed one waits for.
+    /// run that is there and for the restart that a crashed one waits for.
     pub fn auto_restart_saved(&self, script: &Script) {
-        match self.procs.entry(script.id.clone()) {
-            Entry::Occupied(run) => {
-                if let Some(next) = &run.get().restarts_as {
-                    let mut next = next.lock().unwrap();
-                    next.auto_restart = script.auto_restart;
-                    next.auto_restart_policy = script.auto_restart_policy.clone();
-                }
+        let run = self.procs.entry(script.id.clone());
+        let next = match &run {
+            Entry::Occupied(run) => run.get().restarts_as.clone(),
+            Entry::Vacant(_) if script.auto_restarts() => {
+                let due = self.restarts.get(&script.id);
+                due.map(|due| Arc::clone(&due.1))
             }
-            Entry::Vacant(_) if !script.auto_restarts() => drop(self.restarts.remove(&script.id)),
-            Entry::Vacant(_) => {}
+            Entry::Vacant(_) => {
+                self.restarts.remove(&script.id);
+                None
+            }
+        };
+        if let Some(next) = next {
+            let mut next = next.lock().unwrap();
+            next.auto_restart = script.auto_restart;
+            next.auto_restart_policy = script.auto_restart_policy.clone();
         }
     }
 
     /// Inner spawn with shared restart_count for auto-restart bookkeeping.
     /// Takes all arguments by value so the returned future is `Send + 'static`,
     /// safe for recursive auto-restart via tokio::spawn. An automatic restart
-    /// passes the generation of the run that crashed as `restart_of`. The claim
-    /// on the start is held until this returns.
+    /// passes the generation of the run that crashed as `restart_of`, and what
+    /// it `restarts_as`. The claim on the start is held until this returns.
     async fn spawn_inner(
         self,
         _claim: SpawnGuard,
-        script: Script,
+        restarts_as: Arc<Mutex<Script>>,
         cwd: Option<String>,
         restart_count: Arc<AtomicU32>,
         restart_of: Option<u64>,
     ) -> Result<u32, String> {
+        let script = restarts_as.lock().unwrap().clone();
         self.make_way(&script.id, restart_of).await?;
 
         let command_line = command_line_for_script(&script, cwd.as_deref());
@@ -407,7 +415,6 @@ impl ProcessManager {
         let log_buffer = Arc::new(Mutex::new(LogBuffer::new(cap.max(100))));
         let killed = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
-        let restarts_as = Arc::new(Mutex::new(script.clone()));
 
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
@@ -595,7 +602,7 @@ impl ProcessManager {
                         let wanted = !killed_for_watcher.load(Ordering::SeqCst)
                             && restarts_as.lock().unwrap().auto_restarts();
                         if ours && delay_ms.is_some() && wanted {
-                            restarts.insert(id.clone(), generation);
+                            restarts.insert(id.clone(), (generation, Arc::clone(&restarts_as)));
                         }
                         ours
                     });
@@ -651,7 +658,7 @@ impl ProcessManager {
 
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
-                pm_clone.schedule_auto_restart(next, cwd_clone, restart_count, generation);
+                pm_clone.schedule_auto_restart(restarts_as, cwd_clone, restart_count, generation);
             }
         });
 
@@ -662,13 +669,13 @@ impl ProcessManager {
     /// Send issues since spawn_inner is called from a fresh tokio::spawn.
     fn schedule_auto_restart(
         self,
-        script: Script,
+        script: Arc<Mutex<Script>>,
         cwd: Option<String>,
         restart_count: Arc<AtomicU32>,
         crashed: u64,
     ) {
         tokio::spawn(async move {
-            let id = script.id.clone();
+            let id = script.lock().unwrap().id.clone();
             let restarted = async {
                 let claim = self.try_claim_start(&id)?;
                 self.spawn_inner(claim, script, cwd, restart_count, Some(crashed))
@@ -892,8 +899,9 @@ impl ProcessManager {
         // Waits: an automatic restart that was just being made has been
         // cancelled by the stop, but still has to give way.
         let claim = self.claim_start(&script.id).await;
+        let script = Arc::new(Mutex::new(script.clone()));
         self.clone()
-            .spawn_inner(claim, script.clone(), cwd, Arc::default(), None)
+            .spawn_inner(claim, script, cwd, Arc::default(), None)
             .await
     }
 
@@ -1769,6 +1777,7 @@ mod tests {
 
         let pm = lab.pm.clone();
         let claim = pm.claim_start("api").await;
+        let script = Arc::new(Mutex::new(script));
         let restart = pm.spawn_inner(claim, script, lab.cwd(), Arc::default(), cancelled);
 
         assert!(restart.await.is_err());
@@ -1786,6 +1795,7 @@ mod tests {
 
         let pm = lab.pm.clone();
         let claim = pm.claim_start("api").await;
+        let script = Arc::new(Mutex::new(script));
         let restart = pm.spawn_inner(claim, script, lab.cwd(), Arc::default(), cancelled);
 
         assert!(restart.await.is_err());
