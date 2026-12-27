@@ -1313,3 +1313,29 @@ async fn a_script_whose_folder_is_gone_does_not_run_in_a_terminal() {
     assert!(!ran.exists());
     assert!(lab.pm.is_live("clean"), "the run there was must stay");
 }
+
+/// Ending the run that is there takes a while.
+#[tokio::test]
+async fn a_script_whose_folder_goes_away_before_it_can_start_does_not_run_in_a_terminal() {
+    let lab = Lab::new();
+    let folder = lab.dir.path().join("project");
+    std::fs::create_dir(&folder).unwrap();
+    let path = folder.display().to_string();
+    let moves_it = runs_until_stopped("clean", &format!("mv '{path}' '{path}-old'"));
+    let moves_it = lab.script("clean", &moves_it);
+    lab.pm.spawn(&moves_it, Some(path.clone())).await.unwrap();
+    assert!(wait_until(|| folder.join("clean.ready").exists()).await);
+    let ran = lab.dir.path().join("ran");
+    let clean = lab.script("clean", &format!("touch '{}'", ran.display()));
+    let mut config = lab.config(vec![clean]);
+    config.projects[0].path = path.clone();
+
+    let started = start_in_terminal(&lab, &lab.state(config), "clean").await;
+
+    let error = started
+        .err()
+        .expect("there is no folder to run in any more");
+    assert!(error.contains(&path), "{error}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!ran.exists());
+}
