@@ -722,15 +722,17 @@ impl ProcessManager {
         let run = match self.procs.entry(id.to_string()) {
             Entry::Occupied(run) => {
                 let run = run.get();
-                run.killed_by_user.store(true, Ordering::SeqCst);
-                Some((run.pid, Arc::clone(&run.exited), run.generation))
+                let told = run.killed_by_user.swap(true, Ordering::SeqCst);
+                Some((run.pid, Arc::clone(&run.exited), run.generation, told))
             }
             Entry::Vacant(_) => {
                 self.restarts.remove(id);
                 None
             }
         };
-        let Some((pid, exited_flag, generation)) = run else {
+        // `told`: another stop is under way. It is not told again, because many
+        // programs take a second SIGTERM as "right now" and skip their clean-up.
+        let Some((pid, exited_flag, generation, told)) = run else {
             emit_shutdown(
                 &self.app,
                 id,
@@ -782,7 +784,7 @@ impl ProcessManager {
         };
 
         // SIGTERM the process group
-        if !exited_flag.load(Ordering::SeqCst) {
+        if !told && !exited_flag.load(Ordering::SeqCst) {
             unsafe {
                 libc::killpg(pid as i32, libc::SIGTERM);
             }
@@ -842,8 +844,10 @@ impl ProcessManager {
         // Port holders that are still there have left the group (detached
         // daemons, setsid'd children, etc.). They have not been told yet, and
         // get what is left of the time.
-        for holder in &port_holders {
-            holder.signal(libc::SIGTERM);
+        if !told {
+            for holder in &port_holders {
+                holder.signal(libc::SIGTERM);
+            }
         }
         while elapsed < timeout_ms && port_holders.iter().any(|holder| holder.is_alive()) {
             tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
