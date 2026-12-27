@@ -257,6 +257,19 @@ async fn quitting_ends_a_program_that_ignores_the_signal_after_its_shell_has_end
     }
 }
 
+/// Only a stop waits for the rest: a script may be there to start something and be done.
+#[tokio::test]
+async fn a_script_that_ends_by_itself_is_over_while_something_it_started_goes_on() {
+    let lab = Lab::new();
+    let script = lab.script("setup", "( touch helper.ready; sleep 5 ) & sleep 0.3");
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    assert!(wait_until(|| lab.has("helper.ready")).await);
+
+    let started = std::time::Instant::now();
+    assert!(wait_until(|| !lab.pm.is_live("setup")).await);
+    assert!(started.elapsed() < Duration::from_secs(3));
+}
+
 /// Refusing the start must not cut the stop short.
 #[tokio::test]
 async fn a_start_while_quitting_does_not_take_time_away_from_the_script() {

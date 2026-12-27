@@ -28,7 +28,7 @@ use tokio::process::Command;
 
 const LOG_CAPACITY_DEFAULT: usize = 5000;
 const KILL_GRACE_MS: u64 = SHUTDOWN_TIMEOUT_MS_DEFAULT;
-const KILL_POLL_INTERVAL_MS: u64 = 50;
+pub(crate) const KILL_POLL_INTERVAL_MS: u64 = 50;
 const SHUTDOWN_PROGRESS_EMIT_INTERVAL_MS: u64 = 250;
 const AUTO_RESTART_BASE_MS: u64 = 1000;
 const AUTO_RESTART_MAX_MS: u64 = 30_000;
@@ -356,6 +356,10 @@ impl ProcessManager {
             }
         };
 
+        // Before the kill below: refusing the start must not cut short a stop
+        // that is under way.
+        self.check_start(&script.id, restart_of)?;
+
         // Ensure previous instance is fully exited before respawning (UNI-2).
         // A run that is there when a restart is due has replaced it.
         if self.procs.contains_key(&script.id) {
@@ -466,6 +470,9 @@ impl ProcessManager {
         let policy: Option<AutoRestartPolicy> = script.auto_restart_policy.clone();
         tokio::spawn(async move {
             let exit = child.wait().await;
+            while pm_clone.is_finishing(&id) {
+                tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
+            }
             let exit_code = exit.as_ref().ok().and_then(|s| s.code());
             let user_killed = killed_for_watcher.load(Ordering::SeqCst);
             let status = match &exit {
@@ -627,15 +634,7 @@ impl ProcessManager {
 
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
-                match pm_clone.check_start(&id, Some(generation)) {
-                    Ok(()) => pm_clone.schedule_auto_restart(
-                        script_clone,
-                        cwd_clone,
-                        restart_count,
-                        generation,
-                    ),
-                    Err(e) => log::info!("[auto-restart] {id} skipped: {e}"),
-                }
+                pm_clone.schedule_auto_restart(script_clone, cwd_clone, restart_count, generation);
             }
         });
 
@@ -652,10 +651,23 @@ impl ProcessManager {
         crashed: u64,
     ) {
         tokio::spawn(async move {
-            let _ = self
-                .spawn_inner(script, cwd, restart_count, Some(crashed))
-                .await;
+            let id = script.id.clone();
+            let restarted = self.spawn_inner(script, cwd, restart_count, Some(crashed));
+            if let Err(e) = restarted.await {
+                log::info!("[auto-restart] {id} skipped: {e}");
+            }
         });
+    }
+
+    /// Whether something of a run that is being stopped is still there after
+    /// its first process has ended: the shell that leads `a | b` or `./run.sh`
+    /// often ends before the program behind it. The run counts as running until
+    /// then, or until `kill_with_timeout` has given up on it.
+    pub(crate) fn is_finishing(&self, id: &str) -> bool {
+        self.procs.get(id).is_some_and(|run| {
+            run.killed_by_user.load(Ordering::SeqCst)
+                && unsafe { libc::killpg(run.pid as i32, 0) == 0 }
+        })
     }
 
     /// Kill the process group and wait for the watcher to confirm exit.
@@ -773,9 +785,9 @@ impl ProcessManager {
             }
         }
 
-        // If still not exited, SIGKILL. Safe because the watcher hasn't
-        // cleaned up yet — pid can't be reaped+reused while child wait() is
-        // still pending on our side.
+        // If still not exited, SIGKILL. Safe because the pid can't be reused:
+        // either child wait() is still pending on our side, or the group it
+        // names still has a member (`is_finishing`).
         if !exited_flag.load(Ordering::SeqCst) {
             emit_shutdown(
                 &self.app,

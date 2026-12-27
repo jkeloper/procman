@@ -1,5 +1,5 @@
 use crate::events::UiEvents;
-use crate::process::{command_line_for_script, script_env, ProcessManager};
+use crate::process::{command_line_for_script, script_env, ProcessManager, KILL_POLL_INTERVAL_MS};
 use crate::state::AppState;
 use dashmap::DashMap;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
@@ -7,7 +7,7 @@ use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const PTY_BUFFER_LIMIT: usize = 2_000;
@@ -316,6 +316,9 @@ impl PtyManager {
         let exited_for_wait = Arc::clone(&exited);
         std::thread::spawn(move || {
             let status = child.wait();
+            while pm_for_wait.is_finishing(&wait_script_id) {
+                std::thread::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS));
+            }
             // Mark exited SYNCHRONOUSLY, the instant the child is reaped, before
             // the async `notify_pty_exit` hop. `kill_with_timeout` gates its
             // `killpg` on this flag; setting it only inside the deferred async
