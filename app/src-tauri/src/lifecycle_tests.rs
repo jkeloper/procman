@@ -4,6 +4,7 @@ use crate::commands::port::{kill_port, list_ports};
 use crate::commands::pty::PtyManager;
 use crate::events::UiEvents;
 use crate::free_orphaned_ports;
+use crate::process::{ProcessSnapshot, RuntimeStatus};
 use crate::quit::stop_all_scripts;
 use crate::state::AppState;
 use crate::test_support::{port, save_in_editor, server_command, wait_until, Lab};
@@ -332,11 +333,11 @@ async fn killing_a_port_ends_whoever_holds_it() {
 // ---- Quitting -------------------------------------------------------------------------------
 
 /// Runs until it is told to stop, then runs `clean_up`. `<id>.ready` and `<id>.stopping` are
-/// files that show how far it is.
+/// files that show how far it is. Ends by itself after some 30 s, in case the test is interrupted.
 fn runs_until_stopped(id: &str, clean_up: &str) -> String {
     format!(
         "trap 'touch {id}.stopping; {clean_up}; exit 0' TERM; touch {id}.ready; \
-         while true; do sleep 0.05; done"
+         for i in {{1..600}}; do sleep 0.05; done"
     )
 }
 
@@ -669,18 +670,25 @@ async fn a_run_in_a_terminal_replaces_the_restart_that_was_waiting() {
     assert_eq!(starts(&lab), 1);
 }
 
-/// A script has one run at a time, however it is started.
+/// A script has one run at a time, however it is started. As a server with a fixed port does,
+/// this one gives up while another one is there.
 #[tokio::test]
 async fn a_run_in_a_terminal_replaces_the_one_that_is_running() {
     let lab = Lab::new();
-    let script = lab.script("db", &runs_until_stopped("db", "true"));
+    let run = runs_until_stopped("db", "rmdir port");
+    let script = lab.script("db", &format!("mkdir port || exit 1; {run}"));
     lab.pm.spawn(&script, lab.cwd()).await.unwrap();
     assert!(wait_until(|| lab.has("db.ready")).await);
+    std::fs::remove_file(lab.dir.path().join("db.ready")).unwrap();
 
     let state = lab.state(lab.config(vec![script]));
     start_in_terminal(&lab, &state, "db").await.unwrap();
 
     assert!(lab.has("db.stopping"), "the first run must be stopped");
+    assert!(
+        wait_until(|| lab.has("db.ready")).await,
+        "nothing runs now: the new run started before the first one was gone"
+    );
     assert!(lab.pm.is_live("db"));
 }
 
@@ -697,30 +705,35 @@ async fn turning_auto_restart_off_cancels_the_restart_that_is_waiting() {
     assert_eq!(starts(&lab), 1);
 }
 
+/// Save another auto-restart setting for a script while it runs. After that it crashes, each time
+/// it is started. Returns how often it was started when procman has given it up.
+async fn starts_after_saving(before: Option<AutoRestartPolicy>, now: serde_json::Value) -> usize {
+    let lab = Lab::new();
+    let mut script = crashes(&lab, 99);
+    script.command = format!(
+        "until [ -e crash ]; do sleep 0.05; done; {}",
+        script.command
+    );
+    script.auto_restart_policy = before;
+    let state = Arc::new(lab.state(lab.config(vec![script.clone()])));
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+
+    save_in_editor(&lab, &state, "api", json!({ "autoRestartPolicy": now }));
+    std::fs::write(lab.dir.path().join("crash"), "").unwrap();
+
+    let given_up = |run: &ProcessSnapshot| run.status == RuntimeStatus::Crashed;
+    assert!(wait_until(|| lab.pm.list().iter().any(given_up)).await);
+    starts(&lab)
+}
+
 #[tokio::test]
 async fn turning_auto_restart_on_or_off_counts_for_the_script_that_is_running() {
-    let starts_after_a_crash = |before: bool, after: bool| async move {
-        let lab = Lab::new();
-        let mut script = crashes(&lab, 1);
-        script.command = format!(
-            "until [ -e crash ]; do sleep 0.05; done; {}",
-            script.command
-        );
-        script.auto_restart_policy.as_mut().unwrap().enabled = before;
-        lab.pm.spawn(&script, lab.cwd()).await.unwrap();
-
-        lab.pm.set_auto_restart("api", after);
-        std::fs::write(lab.dir.path().join("crash"), "").unwrap();
-
-        assert!(wait_until(|| starts(&lab) == 1 && !lab.pm.is_live("api")).await);
-        past_the_backoff().await;
-        starts(&lab)
-    };
+    let twice = json!({ "enabled": true, "max_retries": 2, "backoff_ms": 250, "jitter_ms": 0 });
     let (off, on) = tokio::join!(
-        starts_after_a_crash(true, false),
-        starts_after_a_crash(false, true)
+        starts_after_saving(Some(AutoRestartPolicy::default()), json!(null)),
+        starts_after_saving(None, twice)
     );
-    assert_eq!((off, on), (1, 2));
+    assert_eq!((off, on), (1, 3));
 }
 
 /// Stopping a script stops the ones that depend on it, too.
@@ -778,6 +791,25 @@ async fn no_script_starts_while_procman_quits() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert!(!lab.has("late.started"), "a script was left behind");
     assert_eq!(lab.pm.running_count(), 0);
+}
+
+/// It has to wait for the run that is there, and meanwhile procman begins to quit.
+#[tokio::test]
+async fn a_start_in_a_terminal_that_is_refused_leaves_nothing_behind() {
+    let lab = Lab::new();
+    start_slow(&lab).await;
+    let state = lab.state(lab.config(vec![lab.script("slow", DEAF)]));
+    let quit = async {
+        assert!(wait_until(|| lab.has("slow.stopping")).await);
+        stop_all_scripts(&state, &lab.pm).await;
+    };
+
+    let (started, ()) = tokio::join!(start_in_terminal(&lab, &state, "slow"), quit);
+
+    assert!(started.is_err());
+    let _ = std::fs::remove_file(lab.dir.path().join("alive"));
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!lab.has("alive"), "the program is still there");
 }
 
 // ---- A project folder that is gone ----------------------------------------------------------

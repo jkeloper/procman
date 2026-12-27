@@ -1761,6 +1761,59 @@ mod tests {
         assert_eq!(lab.pm.script_id_by_pid(by_hand).as_deref(), Some("api"));
     }
 
+    /// A start of `api` that is just being made and takes another 200 ms.
+    async fn start_under_way(pm: &ProcessManager) {
+        pm.spawn_in_flight.insert("api".into(), ());
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        pm.spawn_in_flight.remove("api");
+    }
+
+    /// If that was an automatic restart, the stop has cancelled it, and nothing else would run.
+    #[tokio::test]
+    async fn restarting_by_hand_waits_for_a_start_that_is_under_way() {
+        let lab = crate::test_support::Lab::new();
+        let script = lab.script("api", "sleep 30");
+
+        let ((), restarted) = tokio::join!(
+            start_under_way(&lab.pm),
+            lab.pm.restart_with_timeout(&script, lab.cwd(), 1000)
+        );
+
+        assert!(restarted.is_ok(), "{restarted:?}");
+        assert!(lab.pm.is_live("api"));
+    }
+
+    /// It is refused, but it may have started its program already, and has to end that.
+    #[tokio::test]
+    async fn quitting_waits_for_a_start_that_is_under_way() {
+        let lab = crate::test_support::Lab::new();
+
+        let ((), still_starting) = tokio::join!(start_under_way(&lab.pm), async {
+            lab.pm.kill_all_with_timeout(1000).await;
+            lab.pm.spawn_in_flight.contains_key("api")
+        });
+
+        assert!(!still_starting);
+    }
+
+    /// Nobody else knows about it, and not every program ends when its terminal hangs up.
+    #[tokio::test]
+    async fn a_run_that_is_refused_is_ended() {
+        let lab = crate::test_support::Lab::new();
+        lab.pm.kill_all_with_timeout(1000).await;
+        let mut program = Command::new("/bin/sh")
+            .args(["-c", "trap '' HUP TERM; sleep 20"])
+            .process_group(0)
+            .spawn()
+            .unwrap();
+
+        let refused = lab.pm.register_pty("api", program.id().unwrap()).await;
+
+        assert!(refused.is_err());
+        let ended = tokio::time::timeout(Duration::from_secs(2), program.wait()).await;
+        assert!(ended.is_ok(), "it is still there");
+    }
+
     #[test]
     fn generation_counter_increments_monotonically() {
         let counter = Arc::new(AtomicU64::new(0));
