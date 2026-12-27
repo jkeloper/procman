@@ -40,6 +40,14 @@ impl Terminal {
         self.terminals.kill(&self.id, &lab.pm).await
     }
 
+    /// What the Restart button of the terminal view does.
+    async fn restart(&self, id: &str, lab: &Lab, state: &AppState) -> Result<(), String> {
+        self.terminals.kill(&self.id, &lab.pm).await?;
+        let terminals = &self.terminals;
+        let start = terminals.start_script("lab".into(), id.into(), 80, 24, state, &lab.pm);
+        start.await.map(|_| ())
+    }
+
     fn shown(&self) -> String {
         self.terminals.snapshot(&self.id).concat()
     }
@@ -807,6 +815,22 @@ async fn a_script_that_is_stopped_in_its_terminal_is_not_offered_at_the_next_lau
 
     assert!(!lab.pm.is_live("web"));
     assert_eq!(offered().await, [""; 0]);
+}
+
+/// Its Restart button stops the script, too, but only to start it again.
+#[tokio::test]
+async fn a_script_whose_restart_in_its_terminal_fails_is_offered_at_the_next_launch() {
+    let lab = Lab::new();
+    let state = lab.state(lab.config(vec![lab.script("web", "sleep 30")]));
+    let terminal = start_in_terminal(&lab, &state, "web").await.unwrap();
+    let gone = lab.dir.path().join("gone").display().to_string();
+    state.config.lock().await.projects[0].path = gone;
+
+    let restarted = terminal.restart("web", &lab, &state).await;
+
+    assert!(restarted.is_err(), "there is no folder to run in");
+    let offered = lab.pm.runtime_store().snapshot().await.last_running;
+    assert_eq!(offered, ["web"]);
 }
 
 /// The start puts the script into that list after the stop has taken it out. `then` happens to
