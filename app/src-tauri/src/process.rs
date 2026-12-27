@@ -761,7 +761,12 @@ impl ProcessManager {
         // Now, because procman may quit, or the phone that asks for it hang up,
         // before the stop is over.
         self.runtime_store.mark_running(id, false).await;
-        self.kill_with_timeout(id, timeout_ms).await
+        let stopped = self.kill_with_timeout(id, timeout_ms).await;
+        // A run that was just being started may have put it back.
+        if !self.is_live(id) {
+            self.runtime_store.mark_running(id, false).await;
+        }
+        stopped
     }
 
     async fn stop(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
