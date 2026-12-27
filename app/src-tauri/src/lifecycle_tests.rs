@@ -5,7 +5,6 @@ use crate::commands::pty::PtyManager;
 use crate::config_store::ConfigStore;
 use crate::events::UiEvents;
 use crate::free_orphaned_ports;
-use crate::process::{ProcessSnapshot, RuntimeStatus};
 use crate::quit::stop_all_scripts;
 use crate::state::AppState;
 use crate::test_support::{call_from_page, port, save_in_editor, server_command, wait_until, Lab};
@@ -979,7 +978,7 @@ async fn a_member_that_gives_up_during_a_group_stop_is_stopped_like_the_others()
     let all = json!({ "id": "all" });
     let stop =
         tokio::task::spawn_blocking(move || call_from_page(&page, &state, "stop_group", all));
-    assert!(wait_until(|| has_given_up(&lab)).await);
+    assert!(wait_until(|| lab.pm.has_given_up("api")).await);
     std::fs::write(lab.dir.path().join("go"), "").unwrap();
     stop.await.unwrap();
 
@@ -1142,13 +1141,8 @@ async fn starts_after_saving(
     starts_before_giving_up(&lab).await
 }
 
-fn has_given_up(lab: &Lab) -> bool {
-    let given_up = |run: &ProcessSnapshot| run.status == RuntimeStatus::Crashed;
-    lab.pm.list().iter().any(given_up)
-}
-
 async fn starts_before_giving_up(lab: &Lab) -> usize {
-    assert!(wait_until(|| has_given_up(lab)).await);
+    assert!(wait_until(|| lab.pm.has_given_up("api")).await);
     starts(lab)
 }
 

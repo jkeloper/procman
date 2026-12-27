@@ -152,6 +152,11 @@ pub async fn kill_process(
     state: tauri::State<'_, Arc<AppState>>,
     pm: tauri::State<'_, ProcessManager>,
 ) -> Result<(), String> {
+    if pm.has_given_up(&script_id) {
+        // "Stop all" cannot tell it from a script that waits for its restart.
+        // Its log is still of use; Dismiss drops it.
+        return Ok(());
+    }
     let timeout_ms = shutdown_timeout_ms(&state).await;
     pm.stop_for_good(&script_id, timeout_ms).await
 }

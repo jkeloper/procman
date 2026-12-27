@@ -306,6 +306,13 @@ impl ProcessManager {
             .unwrap_or(false)
     }
 
+    /// A crashed script that is not started again. Its entry is kept for its log.
+    pub fn has_given_up(&self, id: &str) -> bool {
+        self.procs
+            .get(id)
+            .is_some_and(|run| run.status == RuntimeStatus::Crashed)
+    }
+
     /// Update log buffer capacity for new processes. Existing buffers keep
     /// their current capacity until the process restarts.
     pub fn set_log_capacity(&self, cap: usize) {
@@ -758,20 +765,18 @@ impl ProcessManager {
     /// The same because the user wants the script stopped: it is not offered at
     /// the next launch either.
     pub async fn stop_for_good(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
-        let status = self.procs.get(id).map(|run| run.status);
-        if status == Some(RuntimeStatus::Crashed) {
-            // It has given up. Its log is still of use; Dismiss drops it.
-            return Ok(());
-        }
-        // Now, because procman may quit, or the phone that asks for it hang up,
-        // before the stop is over.
-        self.runtime_store.mark_running(id, false).await;
-        let stopped = self.kill_with_timeout(id, timeout_ms).await;
-        // A run that was just being started may have put it back.
-        if !self.is_live(id) {
-            self.runtime_store.mark_running(id, false).await;
-        }
-        stopped
+        let (pm, id) = (self.clone(), id.to_string());
+        let stop = tokio::spawn(async move {
+            // Now, because procman may quit before the stop is over.
+            pm.runtime_store.mark_running(&id, false).await;
+            let stopped = pm.stop(&id, timeout_ms).await;
+            // A run that was just being started may have put it back.
+            if !pm.is_live(&id) {
+                pm.runtime_store.mark_running(&id, false).await;
+            }
+            stopped
+        });
+        stop.await.map_err(|e| format!("stop: {e}"))?
     }
 
     async fn stop(&self, id: &str, timeout_ms: u64) -> Result<(), String> {

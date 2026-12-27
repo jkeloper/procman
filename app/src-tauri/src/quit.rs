@@ -94,8 +94,8 @@ extern "C-unwind" fn should_terminate(
 }
 
 /// `TerminateLater`: once the scripts are stopped. `stopping`: a stop is not over yet, though its
-/// script may be. That alone is no reason to ask, even if it makes way for a new run: procman
-/// offers to start that one at the next launch.
+/// script may be. That alone is no reason to ask: the user has stopped the script, or restarts it,
+/// and then it is offered at the next launch.
 fn decide(
     running: usize,
     stopping: bool,
