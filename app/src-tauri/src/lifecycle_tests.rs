@@ -534,24 +534,40 @@ fn group_all(scripts: &[&str]) -> Group {
     }
 }
 
-/// What the next launch would find if procman ended while `command` stops `slow`, which depends
-/// on `db`.
+/// What the next launch would find if procman ended now.
 struct NextLaunch {
     scripts: Vec<String>,
     offered: Vec<String>,
 }
 
-async fn next_launch_after(command: &'static str, args: serde_json::Value) -> NextLaunch {
+impl NextLaunch {
+    async fn of(lab: &Lab, state: &AppState) -> Self {
+        let saved = ConfigStore::load(&state.config_path).unwrap();
+        let scripts = saved.projects.into_iter().flat_map(|p| p.scripts);
+        Self {
+            scripts: scripts.map(|s| s.id).collect(),
+            offered: lab.pm.runtime_store().snapshot().await.last_running,
+        }
+    }
+}
+
+/// The first is while `command` waits for `slow` to stop. Then the user starts `db` again, and
+/// the second is when the command is over. `slow` and `web` depend on `db`.
+async fn next_launches(command: &'static str, args: serde_json::Value) -> [NextLaunch; 2] {
     let lab = Arc::new(Lab::new());
     let db = lab.script("db", "sleep 30");
-    let mut slow = lab.script("slow", &runs_until_stopped("slow", "sleep 1"));
+    let until_told = "until [ -e go ]; do sleep 0.02; done";
+    let mut slow = lab.script("slow", &runs_until_stopped("slow", until_told));
+    let mut web = lab.script("web", "sleep 30");
     slow.depends_on = vec!["db".into()];
-    for script in [&db, &slow] {
+    web.depends_on = vec!["db".into()];
+    for script in [&db, &slow, &web] {
         lab.pm.spawn(script, lab.cwd()).await.unwrap();
     }
     assert!(wait_until(|| lab.has("slow.ready")).await);
-    let mut config = lab.config(vec![db, slow]);
-    config.groups = vec![group_all(&["db", "slow"])];
+    let mut config = lab.config(vec![db.clone(), slow, web]);
+    config.settings.shutdown_timeout_ms = 10_000;
+    config.groups = vec![group_all(&["db", "web", "slow"])];
     ConfigStore::save(&config, &lab.dir.path().join("config.yaml")).unwrap();
     let state = Arc::new(lab.state(config));
 
@@ -559,28 +575,25 @@ async fn next_launch_after(command: &'static str, args: serde_json::Value) -> Ne
     let stop =
         tokio::task::spawn_blocking(move || call_from_page(&page, &its_state, command, args));
     assert!(wait_until(|| lab.has("slow.stopping")).await);
-    let saved = ConfigStore::load(&state.config_path).unwrap();
-    let scripts = saved.projects.into_iter().flat_map(|p| p.scripts);
-    let next = NextLaunch {
-        scripts: scripts.map(|s| s.id).collect(),
-        offered: lab.pm.runtime_store().snapshot().await.last_running,
-    };
+    let meanwhile = NextLaunch::of(&lab, &state).await;
+    lab.pm.spawn(&db, lab.cwd()).await.unwrap();
+    std::fs::write(lab.dir.path().join("go"), "").unwrap();
 
     stop.await.unwrap();
-    next
+    [meanwhile, NextLaunch::of(&lab, &state).await]
 }
 
 /// Not only when the stop is over: procman may quit, or a phone hang up, before that.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_script_that_is_told_to_stop_is_not_offered_at_the_next_launch() {
     let (one, with_dependents, group) = tokio::join!(
-        next_launch_after("kill_process", json!({ "scriptId": "slow" })),
-        next_launch_after("stop_script_graceful", json!({ "scriptId": "db" })),
-        next_launch_after("stop_group", json!({ "id": "all" })),
+        next_launches("kill_process", json!({ "scriptId": "slow" })),
+        next_launches("stop_script_graceful", json!({ "scriptId": "db" })),
+        next_launches("stop_group", json!({ "id": "all" })),
     );
-    assert_eq!(one.offered, ["db"]);
-    assert_eq!(with_dependents.offered, [""; 0]);
-    assert_eq!(group.offered, [""; 0]);
+    assert_eq!(one.map(|next| next.offered), [["db", "web"]; 2]);
+    assert_eq!(with_dependents.map(|next| next.offered), [[""; 0]; 2]);
+    assert_eq!(group.map(|next| next.offered), [[""; 0]; 2]);
 }
 
 /// The start puts the script into that list after the stop has taken it out.
@@ -608,11 +621,11 @@ async fn a_script_that_is_stopped_while_it_starts_is_not_offered_at_the_next_lau
 #[tokio::test(flavor = "multi_thread")]
 async fn what_is_deleted_is_gone_at_the_next_launch() {
     let (script, project) = tokio::join!(
-        next_launch_after("delete_script", json!({ "projectId": "lab", "id": "slow" })),
-        next_launch_after("delete_project", json!({ "id": "lab" })),
+        next_launches("delete_script", json!({ "projectId": "lab", "id": "slow" })),
+        next_launches("delete_project", json!({ "id": "lab" })),
     );
-    assert_eq!(script.scripts, ["db"]);
-    assert_eq!(project.scripts, [""; 0]);
+    assert_eq!(script.map(|next| next.scripts), [["db", "web"]; 2]);
+    assert_eq!(project.map(|next| next.scripts), [[""; 0]; 2]);
 }
 
 /// What the page gets for `command` at some `moment` of a stop.
