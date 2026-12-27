@@ -125,7 +125,7 @@ impl PtyManager {
     /// I/O session (reader/writer/buffer) is dropped here; the pm entry is
     /// torn down by `kill` (and the wait-thread's `notify_pty_exit`). No-op
     /// when the session is already gone.
-    async fn kill(&self, id: &str, pm: &ProcessManager) -> Result<(), String> {
+    pub(crate) async fn kill(&self, id: &str, pm: &ProcessManager) -> Result<(), String> {
         let Some((_, session)) = self.sessions.remove(id) else {
             return Ok(());
         };

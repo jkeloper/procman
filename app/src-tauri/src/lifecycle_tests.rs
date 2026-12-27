@@ -36,6 +36,10 @@ impl Terminal {
         self.terminals.write(&self.id, text).unwrap();
     }
 
+    async fn stop(&self, lab: &Lab) -> Result<(), String> {
+        self.terminals.kill(&self.id, &lab.pm).await
+    }
+
     fn shown(&self) -> String {
         self.terminals.snapshot(&self.id).concat()
     }
@@ -788,6 +792,20 @@ async fn a_script_that_is_told_to_stop_is_not_offered_at_the_next_launch() {
     assert_eq!(one.map(|next| next.offered), [["db", "web"]; 2]);
     assert_eq!(with_dependents.map(|next| next.offered), [[""; 0]; 2]);
     assert_eq!(group.map(|next| next.offered), [[""; 0]; 2]);
+}
+
+/// The terminal view has a Stop button of its own.
+#[tokio::test]
+async fn a_script_that_is_stopped_in_its_terminal_is_not_offered_at_the_next_launch() {
+    let lab = Lab::new();
+    let state = lab.state(lab.config(vec![lab.script("web", "sleep 30")]));
+    let terminal = start_in_terminal(&lab, &state, "web").await.unwrap();
+    let offered = async || lab.pm.runtime_store().snapshot().await.last_running;
+    assert_eq!(offered().await, ["web"]);
+
+    terminal.stop(&lab).await.unwrap();
+
+    assert_eq!(offered().await, [""; 0]);
 }
 
 /// The start puts the script into that list after the stop has taken it out. `then` happens to
