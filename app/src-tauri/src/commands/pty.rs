@@ -135,15 +135,6 @@ impl PtyManager {
         pm.kill(&script_id).await
     }
 
-    /// WS9: stop every PTY by routing each through `ProcessManager::kill`
-    /// (uniform with piped). Mirrors `kill` for each live I/O session.
-    pub async fn kill_all(&self, pm: &ProcessManager) {
-        let ids: Vec<String> = self.sessions.iter().map(|e| e.key().clone()).collect();
-        for id in ids {
-            let _ = self.kill(&id, pm).await;
-        }
-    }
-
     /// WS9: drop a leftover I/O session for `script_id` without killing the
     /// process (the process is already gone). Called by `dismiss_process` so a
     /// dismissed PTY entry leaves no dangling reader/writer/buffer.
@@ -416,15 +407,6 @@ pub async fn pty_snapshot(
     pty: tauri::State<'_, PtyManager>,
 ) -> Result<Vec<String>, String> {
     Ok(pty.snapshot(&id))
-}
-
-#[tauri::command]
-pub async fn kill_all_pty_sessions(
-    pty: tauri::State<'_, PtyManager>,
-    pm: tauri::State<'_, ProcessManager>,
-) -> Result<(), String> {
-    pty.kill_all(&pm).await;
-    Ok(())
 }
 
 #[cfg(test)]

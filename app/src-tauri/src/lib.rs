@@ -293,7 +293,6 @@ pub fn run() {
             commands::kill_pty,
             commands::list_pty_sessions,
             commands::pty_snapshot,
-            commands::kill_all_pty_sessions,
         ])
         .on_window_event(|window, event| {
             match event {

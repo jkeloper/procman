@@ -195,7 +195,6 @@ export const api = {
   killPty: (id: string) => callRaw<null>('kill_pty', { id }),
   listPtySessions: () => call('list_pty_sessions', {}, z.array(PtySessionSchema)),
   ptySnapshot: (id: string) => call('pty_snapshot', { id }, z.array(z.string())),
-  killAllPtySessions: () => callRaw<null>('kill_all_pty_sessions', {}),
 
   // Groups
   listGroups: () => callRaw('list_groups', {}),
