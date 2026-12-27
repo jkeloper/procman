@@ -19,6 +19,8 @@ mod commands;
 mod config_store;
 mod crash_log;
 mod events;
+#[cfg(test)]
+mod lifecycle_tests;
 mod log_buffer;
 mod log_storage;
 mod process;
@@ -26,6 +28,8 @@ mod runtime_state;
 mod scheduler;
 mod server;
 mod state;
+#[cfg(test)]
+mod test_support;
 mod types;
 mod vscode_scanner;
 mod watcher;

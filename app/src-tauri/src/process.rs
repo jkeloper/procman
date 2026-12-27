@@ -1201,6 +1201,9 @@ pub(crate) fn script_env() -> Vec<(&'static str, String)> {
         ("FORCE_COLOR", "1".into()),
         ("CLICOLOR_FORCE", "1".into()),
         ("TERM", "xterm-256color".into()),
+        // Tests must not run the developer's own shell start-up files.
+        #[cfg(test)]
+        ("HOME", crate::test_support::empty_home()),
     ]
 }
 

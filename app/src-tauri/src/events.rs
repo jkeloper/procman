@@ -3,13 +3,18 @@
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
-/// The app the process code reports to, if there is one.
+/// Tests run real child processes without an app, so there may be no UI to report to.
 #[derive(Clone)]
 pub struct UiEvents(Option<AppHandle>);
 
 impl UiEvents {
     pub fn new(app: AppHandle) -> Self {
         Self(Some(app))
+    }
+
+    #[cfg(test)]
+    pub fn none() -> Self {
+        Self(None)
     }
 
     pub fn app(&self) -> Option<&AppHandle> {
