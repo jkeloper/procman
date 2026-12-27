@@ -337,6 +337,67 @@ async fn a_run_in_a_terminal_replaces_the_restart_that_was_waiting() {
     assert_eq!(starts(&lab), 1);
 }
 
+/// A script has one run at a time, however it is started.
+#[tokio::test]
+async fn a_run_in_a_terminal_replaces_the_one_that_is_running() {
+    let lab = Lab::new();
+    let script = lab.script("db", &runs_until_stopped("db", "true"));
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    assert!(wait_until(|| lab.has("db.ready")).await);
+
+    PtyManager::new(UiEvents::none())
+        .start_script(
+            "lab".into(),
+            "db".into(),
+            80,
+            24,
+            &lab.state(lab.config(vec![script])),
+            &lab.pm,
+        )
+        .await
+        .unwrap();
+
+    assert!(lab.has("db.stopping"), "the first run must be stopped");
+    assert!(lab.pm.is_live("db"));
+}
+
+#[tokio::test]
+async fn turning_auto_restart_off_cancels_the_restart_that_is_waiting() {
+    let lab = Lab::new();
+    wait_for_restart(&lab).await;
+
+    lab.pm.set_auto_restart("api", false);
+
+    past_the_backoff().await;
+    assert_eq!(starts(&lab), 1);
+}
+
+#[tokio::test]
+async fn turning_auto_restart_on_or_off_counts_for_the_script_that_is_running() {
+    let starts_after_a_crash = |before: bool, after: bool| async move {
+        let lab = Lab::new();
+        let mut script = crashes(&lab, 1);
+        script.command = format!(
+            "until [ -e crash ]; do sleep 0.05; done; {}",
+            script.command
+        );
+        script.auto_restart_policy.as_mut().unwrap().enabled = before;
+        lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+
+        lab.pm.set_auto_restart("api", after);
+        std::fs::write(lab.dir.path().join("crash"), "").unwrap();
+
+        assert!(wait_until(|| starts(&lab) == 1 && !lab.pm.is_live("api")).await);
+        past_the_backoff().await;
+        starts(&lab)
+    };
+    let (off, on) = tokio::join!(
+        starts_after_a_crash(true, false),
+        starts_after_a_crash(false, true)
+    );
+    assert_eq!((off, on), (1, 2));
+}
+
 /// Stopping a script stops the ones that depend on it, too.
 #[tokio::test]
 async fn stopping_a_script_stops_a_dependent_that_waits_for_its_restart() {
@@ -382,12 +443,14 @@ async fn no_script_starts_while_procman_quits() {
     let state = lab.state(lab.config(vec![]));
     let start_late = async {
         assert!(wait_until(|| lab.has("slow.stopping")).await);
-        let late = lab.script("late", "sleep 30");
+        let late = lab.script("late", "touch late.started; sleep 30");
         lab.pm.spawn(&late, lab.cwd()).await
     };
 
     let ((), late) = tokio::join!(stop_all_scripts(&state, &lab.pm), start_late);
 
-    assert_eq!(lab.pm.running_count(), 0, "a script was left behind");
     assert!(late.is_err());
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!lab.has("late.started"), "a script was left behind");
+    assert_eq!(lab.pm.running_count(), 0);
 }

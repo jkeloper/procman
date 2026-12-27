@@ -175,6 +175,7 @@ pub async fn update_script(
     depends_on: Option<Vec<String>>,  // S4: None = don't change, Some(vec) = replace
     schedule: Option<Option<ScheduleSpec>>, // Some(None) = clear, None = don't change
     state: tauri::State<'_, Arc<AppState>>,
+    pm: tauri::State<'_, ProcessManager>,
 ) -> Result<Script, String> {
     // Validate ports up front so we can bail without mutating state.
     let validated_ports = match ports {
@@ -216,7 +217,9 @@ pub async fn update_script(
         })
         .await
         .map_err(|e| e.to_string())?;
-    result.ok_or_else(|| format!("script not found: {project_id}/{id}"))
+    let script = result.ok_or_else(|| format!("script not found: {project_id}/{id}"))?;
+    pm.set_auto_restart(&id, script.auto_restarts());
+    Ok(script)
 }
 
 #[tauri::command]

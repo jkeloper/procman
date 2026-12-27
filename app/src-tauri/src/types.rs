@@ -85,6 +85,14 @@ pub struct Script {
     pub depends_on: Vec<String>,
 }
 
+impl Script {
+    /// Whether a crash is followed by a restart. A policy wins over the simple switch.
+    pub fn auto_restarts(&self) -> bool {
+        let policy = self.auto_restart_policy.as_ref();
+        policy.map_or(self.auto_restart, |policy| policy.enabled)
+    }
+}
+
 /// Per-script scheduled execution. `cron` is a five-field local-time
 /// expression: minute hour day-of-month month day-of-week.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -440,6 +448,22 @@ mod tests {
         let back: Script = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(s, back);
         assert_eq!(back.ports.len(), 3);
+    }
+
+    #[test]
+    fn a_restart_policy_wins_over_the_simple_switch() {
+        let script = |auto_restart, policy: Option<bool>| -> Script {
+            serde_json::from_value(serde_json::json!({
+                "id": "s", "name": "s", "command": "true",
+                "auto_restart": auto_restart,
+                "auto_restart_policy": policy.map(|enabled| serde_json::json!({"enabled": enabled})),
+            }))
+            .unwrap()
+        };
+        assert!(script(true, None).auto_restarts());
+        assert!(!script(false, None).auto_restarts());
+        assert!(script(false, Some(true)).auto_restarts());
+        assert!(!script(true, Some(false)).auto_restarts());
     }
 
     #[test]

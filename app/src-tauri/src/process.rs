@@ -15,7 +15,7 @@ use crate::runtime_state::RuntimeStore;
 use crate::types::{
     clamp_shutdown_timeout_ms, AutoRestartPolicy, LogStream, Script, SHUTDOWN_TIMEOUT_MS_DEFAULT,
 };
-use dashmap::DashMap;
+use dashmap::{mapref::entry::Entry, DashMap};
 use rand::Rng;
 use serde::Serialize;
 use std::sync::{
@@ -175,11 +175,9 @@ struct Managed {
     killed_by_user: Arc<AtomicBool>,
     /// Set by the watcher task when child.wait() returns. kill() polls this.
     exited: Arc<AtomicBool>,
-    /// H2: set by kill() (user-initiated stop) or by a fresh spawn that
-    /// replaced this entry. Auto-restart timers check it after the
-    /// backoff sleep and abort if set. The `Arc` is shared with the
-    /// watcher closure so the flag survives past entry removal.
-    respawn_cancelled: Arc<AtomicBool>,
+    /// Whether a crash of this run is followed by a restart. Starts as the
+    /// script's setting; see `set_auto_restart`.
+    auto_restart: Arc<AtomicBool>,
 }
 
 #[derive(Clone)]
@@ -204,6 +202,13 @@ pub struct ProcessManager {
     /// second `procs.insert` overwrite (and orphan) the first, leaking a
     /// port-binding child `kill()` can never reach. Released via RAII.
     spawn_in_flight: Arc<DashMap<String, ()>>,
+    /// Crashed scripts that wait for their automatic restart: script id →
+    /// generation of the run that crashed. Removing the row cancels the
+    /// restart. Only changed while the id is locked in `procs`, so a script
+    /// that is being restarted is always in one of the two maps.
+    restarts: Arc<DashMap<String, u64>>,
+    /// Set once procman stops everything to quit.
+    quitting: Arc<AtomicBool>,
 }
 
 /// RAII claim for `ProcessManager::spawn_in_flight`. Removing the id on drop
@@ -230,6 +235,8 @@ impl ProcessManager {
             app,
             runtime_store,
             spawn_in_flight: Arc::new(DashMap::new()),
+            restarts: Arc::new(DashMap::new()),
+            quitting: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -276,18 +283,57 @@ impl ProcessManager {
 
     pub async fn spawn(&self, script: &Script, cwd: Option<String>) -> Result<u32, String> {
         self.clone()
-            .spawn_inner(script.clone(), cwd, Arc::new(AtomicU32::new(0)))
+            .spawn_inner(script.clone(), cwd, Arc::new(AtomicU32::new(0)), None)
             .await
+    }
+
+    /// Why a run must not start now, if so. `restart_of`: see `spawn_inner`.
+    fn check_start(&self, id: &str, restart_of: Option<u64>) -> Result<(), String> {
+        if self.quitting.load(Ordering::SeqCst) {
+            return Err("procman is quitting".into());
+        }
+        if restart_of.is_some() && self.restarts.get(id).map(|due| *due) != restart_of {
+            return Err(format!("the restart was cancelled: {id}"));
+        }
+        Ok(())
+    }
+
+    /// Become the owner of a run that has just started. On an error the caller
+    /// must end it, because nobody else knows about it.
+    fn track(&self, id: &str, run: Managed, restart_of: Option<u64>) -> Result<(), String> {
+        // Locks the id: a stop that comes while the run starts has either
+        // cancelled the restart already, or finds the run after this.
+        let slot = self.procs.entry(id.to_string());
+        if matches!(&slot, Entry::Occupied(run) if run.get().status == RuntimeStatus::Running) {
+            return Err(format!("script already running: {id}"));
+        }
+        self.check_start(id, restart_of)?;
+        self.restarts.remove(id);
+        self.pid_index.insert(run.pid, id.to_string());
+        slot.insert(run);
+        Ok(())
+    }
+
+    /// Whether the script starts again when it crashes, from now on. `false`
+    /// also cancels the restart that a crashed script is waiting for.
+    pub fn set_auto_restart(&self, id: &str, on: bool) {
+        match self.procs.entry(id.to_string()) {
+            Entry::Occupied(run) => run.get().auto_restart.store(on, Ordering::SeqCst),
+            Entry::Vacant(_) if !on => drop(self.restarts.remove(id)),
+            Entry::Vacant(_) => {}
+        }
     }
 
     /// Inner spawn with shared restart_count for auto-restart bookkeeping.
     /// Takes all arguments by value so the returned future is `Send + 'static`,
-    /// safe for recursive auto-restart via tokio::spawn.
+    /// safe for recursive auto-restart via tokio::spawn. An automatic restart
+    /// passes the generation of the run that crashed as `restart_of`.
     async fn spawn_inner(
         self,
         script: Script,
         cwd: Option<String>,
         restart_count: Arc<AtomicU32>,
+        restart_of: Option<u64>,
     ) -> Result<u32, String> {
         // Claim a per-id spawn slot atomically (check-then-insert under the
         // DashMap shard lock, released before any await) so a concurrent start
@@ -296,7 +342,6 @@ impl ProcessManager {
         // including the kill() below — so a concurrent caller serializes behind
         // this start instead of racing it. Released on drop (every exit path).
         let _spawn_guard = {
-            use dashmap::mapref::entry::Entry;
             match self.spawn_in_flight.entry(script.id.clone()) {
                 Entry::Occupied(_) => {
                     return Err(format!("start already in progress: {}", script.id));
@@ -312,9 +357,6 @@ impl ProcessManager {
         };
 
         // Ensure previous instance is fully exited before respawning (UNI-2).
-        // kill() sets the previous entry's `respawn_cancelled`, so any
-        // auto-restart timer still sleeping for that entry will abort when
-        // it wakes up — preventing a double-spawn race (H2).
         if self.procs.contains_key(&script.id) {
             self.kill(&script.id).await?;
         }
@@ -337,14 +379,36 @@ impl ProcessManager {
         let log_buffer = Arc::new(Mutex::new(LogBuffer::new(cap.max(100))));
         let killed = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
-        // H2: fresh entry starts with respawn_cancelled = false; kill()
-        // will flip it true later. We keep the Arc on the watcher closure
-        // so the watcher's auto-restart path can observe cancellation
-        // even after the DashMap entry is removed.
-        let respawn_cancelled = Arc::new(AtomicBool::new(false));
+        let auto_restart = Arc::new(AtomicBool::new(script.auto_restarts()));
 
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
+
+        let started_at_ms = now_ms();
+        let cur_restart = restart_count.load(Ordering::Relaxed);
+        let generation = self.generation_counter.fetch_add(1, Ordering::SeqCst) + 1;
+        let bound_at_ms = started_at_ms.max(0) as u64;
+        let run = Managed {
+            generation,
+            pid,
+            status: RuntimeStatus::Running,
+            kind: ProcessKind::Piped,
+            started_at_ms,
+            wrapper_pid: Some(pid),
+            bound_at_ms: Some(bound_at_ms),
+            command: command_line,
+            log_buffer: Arc::clone(&log_buffer),
+            killed_by_user: Arc::clone(&killed),
+            exited: Arc::clone(&exited),
+            auto_restart: Arc::clone(&auto_restart),
+        };
+        if let Err(e) = self.track(&script.id, run, restart_of) {
+            unsafe {
+                libc::killpg(pid as i32, libc::SIGKILL);
+            }
+            let _ = child.wait().await;
+            return Err(e);
+        }
 
         spawn_reader(
             stdout,
@@ -360,29 +424,6 @@ impl ProcessManager {
             Arc::clone(&log_buffer),
             self.app.clone(),
         );
-
-        let started_at_ms = now_ms();
-        let cur_restart = restart_count.load(Ordering::Relaxed);
-        let generation = self.generation_counter.fetch_add(1, Ordering::SeqCst) + 1;
-        let bound_at_ms = started_at_ms.max(0) as u64;
-        self.procs.insert(
-            script.id.clone(),
-            Managed {
-                generation,
-                pid,
-                status: RuntimeStatus::Running,
-                kind: ProcessKind::Piped,
-                started_at_ms,
-                wrapper_pid: Some(pid),
-                bound_at_ms: Some(bound_at_ms),
-                command: command_line,
-                log_buffer,
-                killed_by_user: Arc::clone(&killed),
-                exited: Arc::clone(&exited),
-                respawn_cancelled: Arc::clone(&respawn_cancelled),
-            },
-        );
-        self.pid_index.insert(pid, script.id.clone());
 
         // WS5: backend now owns `last_running`. This single mark covers every
         // spawn entry point (manual start, group, remote, auto-restart, and
@@ -407,11 +448,11 @@ impl ProcessManager {
         // Watcher: classify exit + emit + auto-restart with backoff if enabled.
         let app = self.app.clone();
         let procs = Arc::clone(&self.procs);
+        let restarts = Arc::clone(&self.restarts);
         let pid_index = Arc::clone(&self.pid_index);
         let id = script.id.clone();
         let killed_for_watcher = Arc::clone(&killed);
         let exited_for_watcher = Arc::clone(&exited);
-        let respawn_cancelled_for_watcher = Arc::clone(&respawn_cancelled);
         let pm_clone = self.clone();
         let script_clone = script.clone();
         let cwd_clone = cwd.clone();
@@ -419,8 +460,6 @@ impl ProcessManager {
         // legacy `auto_restart` bool. `None` + legacy bool true keeps the
         // old behaviour (exp backoff, no retry ceiling, no jitter).
         let policy: Option<AutoRestartPolicy> = script.auto_restart_policy.clone();
-        let legacy_auto_restart = script.auto_restart;
-        let my_generation = generation;
         tokio::spawn(async move {
             let exit = child.wait().await;
             let exit_code = exit.as_ref().ok().and_then(|s| s.code());
@@ -444,24 +483,17 @@ impl ProcessManager {
                 },
             );
 
-            // v3: Auto-restart decision is policy-driven when present,
-            // falling back to the legacy `auto_restart: true` (exp backoff,
-            // unlimited). An explicitly disabled policy short-circuits even
-            // if the legacy bool is true — the policy is authoritative.
-            let restart_allowed = match &policy {
-                Some(p) => p.enabled,
-                None => legacy_auto_restart,
-            };
             // WS2: compute the backoff delay *before* deciding entry
-            // disposition. `crash_eligible` means a crash that the policy
-            // would auto-restart; `delay_ms` is `Some` only when a respawn
+            // disposition. `crash_eligible` means a crash of a script that
+            // auto-restarts; `delay_ms` is `Some` only when a respawn
             // is actually scheduled (retries not exhausted). This lets us
             // distinguish three outcomes:
             //   - respawn scheduled  → remove entry (fresh buffer replaces it)
             //   - terminal crash     → retain entry as Crashed (logs survive)
             //   - stop / user-kill   → remove entry (unchanged)
-            let crash_eligible =
-                restart_allowed && status == RuntimeStatus::Crashed && !user_killed;
+            let crash_eligible = auto_restart.load(Ordering::SeqCst)
+                && status == RuntimeStatus::Crashed
+                && !user_killed;
             let mut attempt_for_restart: Option<u32> = None;
             let delay_ms: Option<u64> = if crash_eligible {
                 // Flapping window: if THIS incarnation stayed up for a stable
@@ -529,8 +561,16 @@ impl ProcessManager {
                 }
                 EntryDisposition::Remove => {
                     // Respawn-scheduling crash, clean stop, or user-kill:
-                    // drop the entry iff it still matches this generation.
-                    procs.remove_if(&id, |_, m| m.generation == generation);
+                    // drop the entry iff it still matches this generation. A
+                    // restart takes its place in the same step, unless a stop
+                    // came in since `crash_eligible` was read.
+                    procs.remove_if(&id, |_, m| {
+                        let ours = m.generation == generation;
+                        if ours && delay_ms.is_some() && auto_restart.load(Ordering::SeqCst) {
+                            restarts.insert(id.clone(), generation);
+                        }
+                        ours
+                    });
                 }
             }
             pid_index.remove(&pid);
@@ -583,26 +623,14 @@ impl ProcessManager {
 
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
-                // H2: race guard. Any of the following disqualifies the
-                // respawn:
-                //   (a) kill() (user stop) fired while we slept → flag set
-                //   (b) killed_by_user observed right now (belt & braces)
-                //   (c) another spawn already inserted a newer entry
-                //       (different generation) — the user/dependency
-                //       restart already handled it
-                // All three are cheap to check.
-                let cancelled = respawn_cancelled_for_watcher.load(Ordering::SeqCst);
-                let user_now = killed_for_watcher.load(Ordering::SeqCst);
-                let replaced = procs
-                    .get(&id)
-                    .map(|m| m.generation != my_generation)
-                    .unwrap_or(false);
-                if cancelled || user_now || replaced {
-                    log::info!(
-                        "[auto-restart] {id} skipped (cancelled={cancelled} user={user_now} replaced={replaced})"
-                    );
-                } else if !procs.contains_key(&id) {
-                    pm_clone.schedule_auto_restart(script_clone, cwd_clone, restart_count);
+                match pm_clone.check_start(&id, Some(generation)) {
+                    Ok(()) => pm_clone.schedule_auto_restart(
+                        script_clone,
+                        cwd_clone,
+                        restart_count,
+                        generation,
+                    ),
+                    Err(e) => log::info!("[auto-restart] {id} skipped: {e}"),
                 }
             }
         });
@@ -617,9 +645,12 @@ impl ProcessManager {
         script: Script,
         cwd: Option<String>,
         restart_count: Arc<AtomicU32>,
+        crashed: u64,
     ) {
         tokio::spawn(async move {
-            let _ = self.spawn_inner(script, cwd, restart_count).await;
+            let _ = self
+                .spawn_inner(script, cwd, restart_count, Some(crashed))
+                .await;
         });
     }
 
@@ -649,7 +680,10 @@ impl ProcessManager {
 
     pub async fn kill_with_timeout(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
         let timeout_ms = clamp_shutdown_timeout_ms(timeout_ms);
-        let (pid, killed_flag, exited_flag, generation, respawn_cancelled_flag) = {
+        // First, so that a crashed script that is not running right now does
+        // not come back either.
+        self.set_auto_restart(id, false);
+        let (pid, killed_flag, exited_flag, generation) = {
             let Some(m) = self.procs.get(id) else {
                 emit_shutdown(
                     &self.app,
@@ -666,13 +700,8 @@ impl ProcessManager {
                 Arc::clone(&m.killed_by_user),
                 Arc::clone(&m.exited),
                 m.generation,
-                Arc::clone(&m.respawn_cancelled),
             )
         };
-        // H2: cancel any pending auto-restart timer that belongs to this
-        // generation. Must be set BEFORE we SIGTERM so the watcher can't
-        // observe crash → schedule restart → we clear the flag too late.
-        respawn_cancelled_flag.store(true, Ordering::SeqCst);
         killed_flag.store(true, Ordering::SeqCst);
         emit_shutdown(
             &self.app,
@@ -810,7 +839,7 @@ impl ProcessManager {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
         self.clone()
-            .spawn_inner(script.clone(), cwd, Arc::new(AtomicU32::new(0)))
+            .spawn_inner(script.clone(), cwd, Arc::new(AtomicU32::new(0)), None)
             .await
     }
 
@@ -841,38 +870,31 @@ impl ProcessManager {
         script_id: &str,
         pid: u32,
     ) -> Result<(u64, Arc<AtomicBool>, Arc<AtomicBool>), String> {
-        // Double-run guard: refuse to register if a live entry already owns
-        // this id. The caller kills + retries for a uniform restart.
-        if self.is_live(script_id) {
-            return Err(format!("script already running: {script_id}"));
-        }
-
         let generation = self.generation_counter.fetch_add(1, Ordering::SeqCst) + 1;
         let started_at_ms = now_ms();
         let bound_at_ms = started_at_ms.max(0) as u64;
         let cap = self.log_capacity.load(Ordering::Relaxed) as usize;
         let killed = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
-        let respawn_cancelled = Arc::new(AtomicBool::new(false));
 
-        self.procs.insert(
-            script_id.to_string(),
-            Managed {
-                generation,
-                pid,
-                status: RuntimeStatus::Running,
-                kind: ProcessKind::Pty,
-                started_at_ms,
-                wrapper_pid: Some(pid),
-                bound_at_ms: Some(bound_at_ms),
-                command: String::new(),
-                log_buffer: Arc::new(Mutex::new(LogBuffer::new(cap.max(100)))),
-                killed_by_user: Arc::clone(&killed),
-                exited: Arc::clone(&exited),
-                respawn_cancelled: Arc::clone(&respawn_cancelled),
-            },
-        );
-        self.pid_index.insert(pid, script_id.to_string());
+        let run = Managed {
+            generation,
+            pid,
+            status: RuntimeStatus::Running,
+            kind: ProcessKind::Pty,
+            started_at_ms,
+            wrapper_pid: Some(pid),
+            bound_at_ms: Some(bound_at_ms),
+            command: String::new(),
+            log_buffer: Arc::new(Mutex::new(LogBuffer::new(cap.max(100)))),
+            killed_by_user: Arc::clone(&killed),
+            exited: Arc::clone(&exited),
+            // The user drives the terminal: it never restarts by itself.
+            auto_restart: Arc::new(AtomicBool::new(false)),
+        };
+        // Double-run guard: refuses if a live entry already owns this id. The
+        // caller kills + retries for a uniform restart.
+        self.track(script_id, run, None)?;
         self.runtime_store.mark_running(script_id, true).await;
 
         emit_status(
@@ -1070,20 +1092,21 @@ impl ProcessManager {
     /// `dismiss_process` command after the user has read a crashed script's
     /// post-mortem log. Only removes entries that are NOT actively Running;
     /// a live entry is left untouched so we never strand a running process's
-    /// pid_index / buffer. No-op if the entry is already gone.
+    /// pid_index / buffer. A crashed script that waits for its restart has no
+    /// entry; its restart is cancelled.
     pub fn dismiss(&self, id: &str) {
-        let pid = {
-            match self.procs.get(id) {
-                Some(m) if m.status == RuntimeStatus::Running => return,
-                Some(m) => m.pid,
-                None => return,
-            }
-        };
+        if self.is_live(id) {
+            return;
+        }
+        self.set_auto_restart(id, false);
         // Only remove if still non-Running (status can't transition back to
         // Running without a fresh spawn, which would re-insert a new entry).
-        self.procs
+        let dismissed = self
+            .procs
             .remove_if(id, |_, m| m.status != RuntimeStatus::Running);
-        self.pid_index.remove(&pid);
+        if let Some((_, m)) = dismissed {
+            self.pid_index.remove(&m.pid);
+        }
     }
 
     /// Clear the log buffer for a given script. No-op if the script
@@ -1096,8 +1119,10 @@ impl ProcessManager {
     }
 
     /// E1: Stop all scripts, for quitting. All at once, so that it takes one
-    /// timeout at most and not one per script.
+    /// timeout at most and not one per script. Nothing starts any more after
+    /// this: it would be left behind.
     pub async fn kill_all_with_timeout(&self, timeout_ms: u64) {
+        self.quitting.store(true, Ordering::SeqCst);
         let ids: Vec<String> = self.procs.iter().map(|e| e.key().clone()).collect();
         let mut stops = tokio::task::JoinSet::new();
         for id in ids {
@@ -1129,9 +1154,9 @@ impl ProcessManager {
         dependents: &[String],
         timeout_ms: u64,
     ) -> Result<(), String> {
-        // Kill dependents first (only those currently running).
+        // Kill dependents first (only those running or about to restart).
         for dep_id in dependents {
-            if self.procs.contains_key(dep_id) {
+            if self.procs.contains_key(dep_id) || self.restarts.contains_key(dep_id) {
                 let _ = self.kill_with_timeout(dep_id, timeout_ms).await;
             }
         }
@@ -1442,9 +1467,6 @@ pub(crate) fn compute_restart_delay_policy(
     attempt: u32,
     jitter_fn: impl FnOnce(u64) -> u64,
 ) -> Option<u64> {
-    if !policy.enabled {
-        return None;
-    }
     if policy.max_retries != 0 && attempt > policy.max_retries {
         return None;
     }
@@ -1581,17 +1603,6 @@ mod tests {
     //     a live AppHandle). ---
 
     #[test]
-    fn policy_disabled_returns_none() {
-        let p = AutoRestartPolicy {
-            enabled: false,
-            max_retries: 5,
-            backoff_ms: 1000,
-            jitter_ms: 0,
-        };
-        assert_eq!(compute_restart_delay_policy(&p, 1, |_| 0), None);
-    }
-
-    #[test]
     fn policy_max_retries_zero_is_unlimited() {
         let p = AutoRestartPolicy {
             enabled: true,
@@ -1693,25 +1704,19 @@ mod tests {
         assert_eq!(compute_restart_delay_legacy(10), AUTO_RESTART_MAX_MS);
     }
 
-    // --- 후속 4: H2 race harness (generation-epoch + respawn_cancelled). ---
-    //
-    // The full race (manual-start lands while auto-restart sleeps) requires
-    // a live AppHandle + emitter to exercise. That's deferred to an
-    // integration test. Here we verify the bare generation-semantic
-    // correctness: an Arc<AtomicBool> shared with the watcher survives
-    // past DashMap entry removal and correctly signals cancellation.
-    #[test]
-    fn respawn_cancelled_flag_survives_entry_removal() {
-        // Mimic the watcher closure's capture of the Arc<AtomicBool>.
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let watcher_handle = Arc::clone(&cancelled);
+    /// The stop comes after the restart was found to be due.
+    #[tokio::test]
+    async fn a_restart_that_is_cancelled_while_it_starts_is_ended() {
+        let lab = crate::test_support::Lab::new();
+        let script = lab.script("api", "touch started; sleep 30");
+        let cancelled = Some(1);
 
-        // kill() flips the shared flag BEFORE removing the DashMap entry.
-        cancelled.store(true, Ordering::SeqCst);
-        drop(cancelled); // entry removed — outer Arc gone.
+        let pm = lab.pm.clone();
+        let restart = pm.spawn_inner(script, lab.cwd(), Arc::default(), cancelled);
 
-        // Watcher closure still observes the cancellation via its clone.
-        assert!(watcher_handle.load(Ordering::SeqCst));
+        assert!(restart.await.is_err());
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(!lab.has("started") && !lab.pm.is_running("api"));
     }
 
     #[test]
