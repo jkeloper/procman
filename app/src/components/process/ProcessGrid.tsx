@@ -269,8 +269,12 @@ export function ProcessGrid({ projectId, projectPath, onScriptsChanged }: Props)
       destructive: true,
     });
     if (!ok) return;
+    // Stopping also cancels the automatic restart that a crashed script may be waiting for.
+    const restarting = scripts.filter(
+      (s) => statuses[s.id] === 'crashed' && (s.auto_restart_policy?.enabled ?? s.auto_restart),
+    );
     await Promise.all(
-      runningScripts
+      [...runningScripts, ...restarting]
         .filter((s) => !busy.has(s.id) && !isShutdownActive(shutdowns[s.id]))
         .map((s) => withBusy(s.id, () => api.killProcess(s.id))),
     );

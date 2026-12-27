@@ -244,7 +244,7 @@ pub async fn update_script(
         .await
         .map_err(|e| e.to_string())?;
     let script = result.ok_or_else(|| format!("script not found: {project_id}/{id}"))?;
-    pm.set_auto_restart(&id, script.auto_restarts());
+    pm.auto_restart_saved(&script);
     Ok(script)
 }
 

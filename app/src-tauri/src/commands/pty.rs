@@ -168,6 +168,8 @@ impl PtyManager {
         state: &AppState,
         pm: &ProcessManager,
     ) -> Result<PtySessionInfo, String> {
+        // Held until this returns.
+        let _claim = pm.claim_start(&script_id).await;
         if let Some(existing) = self.find_by_script(&script_id) {
             let _ = self.resize(&existing.id, cols, rows);
             return Ok(existing);
@@ -176,16 +178,25 @@ impl PtyManager {
         let (script, cwd) = crate::commands::process::find_script(state, &project_id, &script_id)
             .await
             .ok_or_else(|| format!("script not found: {project_id}/{script_id}"))?;
-        pm.check_start(&script_id, None)?;
         // portable-pty would run the command in the home folder instead.
         if !std::path::Path::new(&cwd).is_dir() {
             return Err(format!("project folder not found: {cwd}"));
         }
+        // Before the new run starts: the one that is there may have the port that it needs.
+        pm.make_way(&script_id, None).await?;
         let command_line = command_line_for_script(&script, Some(&cwd));
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(pty_size(cols, rows))
             .map_err(|e| format!("open pty: {e}"))?;
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("pty reader: {e}"))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("pty writer: {e}"))?;
 
         let mut cmd = CommandBuilder::new("/bin/zsh");
         cmd.args(["-l", "-c", &command_line]);
@@ -198,56 +209,19 @@ impl PtyManager {
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("pty spawn: {e}"))?;
-        let pid = child.process_id();
         drop(pair.slave);
+        let pid = child.process_id().ok_or("pty child has no pid")?;
 
         // WS9 zero-orphan guarantee: the OS process is alive the instant
-        // `spawn_command` returns, but it isn't owned by ProcessManager until
-        // `register_pty` succeeds, nor reachable for cleanup until the
-        // wait-thread is installed. So we hold an independent killer and SIGKILL
-        // the child on *every* error path between here and full tracking, and we
-        // run all fallible steps (pid / reader / writer / register) BEFORE the
-        // infallible session-insert + thread spawn. `register_pty` is therefore
-        // the last fallible step, so its failure leaves no pm entry to unwind —
-        // we just kill the freshly-spawned child.
-        let mut killer = child.clone_killer();
-        let Some(pid_u32) = pid else {
-            let _ = killer.kill();
-            return Err("pty child has no pid".into());
-        };
-        let mut reader = match pair.master.try_clone_reader() {
-            Ok(r) => r,
-            Err(e) => {
-                let _ = killer.kill();
-                return Err(format!("pty reader: {e}"));
-            }
-        };
-        let mut writer = match pair.master.take_writer() {
-            Ok(w) => w,
-            Err(e) => {
-                let _ = killer.kill();
-                return Err(format!("pty writer: {e}"));
-            }
-        };
-
-        // `register_pty` is the double-run guard: if a live entry already owns
-        // this script (piped run or stale PTY) it returns Err, and we do a
-        // uniform kill+restart (one retry). Any failure here kills the
-        // freshly-spawned child so nothing escapes untracked.
-        let (generation, _killed, exited) = match pm.register_pty(&script.id, pid_u32).await {
+        // `spawn_command` returns, but ProcessManager does not own it until
+        // `register_pty` succeeds. That is therefore the only fallible step
+        // after it, and ends the child if it fails.
+        let (generation, _killed, exited) = match pm.register_pty(&script.id, pid).await {
             Ok(handles) => handles,
-            Err(_) => {
-                if let Err(e) = pm.kill(&script.id).await {
-                    let _ = killer.kill();
-                    return Err(e);
-                }
-                match pm.register_pty(&script.id, pid_u32).await {
-                    Ok(handles) => handles,
-                    Err(e) => {
-                        let _ = killer.kill();
-                        return Err(e);
-                    }
-                }
+            Err(e) => {
+                // Reap it, but do not wait for that here.
+                std::thread::spawn(move || child.wait());
+                return Err(e);
             }
         };
 
@@ -268,7 +242,7 @@ impl PtyManager {
             id: id.clone(),
             project_id,
             script_id: script.id.clone(),
-            pid,
+            pid: Some(pid),
             command: script.command.clone(),
             started_at_ms: now_ms(),
         };

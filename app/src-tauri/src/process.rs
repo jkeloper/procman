@@ -175,9 +175,10 @@ struct Managed {
     killed_by_user: Arc<AtomicBool>,
     /// Set by the watcher task when child.wait() returns. kill() polls this.
     exited: Arc<AtomicBool>,
-    /// Whether a crash of this run is followed by a restart. Starts as the
-    /// script's setting; see `set_auto_restart`.
-    auto_restart: Arc<AtomicBool>,
+    /// What an automatic restart starts: the script as it was when this run
+    /// started, but with the auto-restart setting that was saved last. `None`
+    /// for a run that never restarts by itself.
+    restarts_as: Option<Arc<Mutex<Script>>>,
 }
 
 #[derive(Clone)]
@@ -194,8 +195,8 @@ pub struct ProcessManager {
     /// auto-restart/restart/shutdown kill paths intentionally do NOT touch
     /// it so the session-restore set survives those transitions.
     runtime_store: Arc<RuntimeStore>,
-    /// Per-id "spawn in progress" set. `spawn_inner` claims an id here before
-    /// it does its check-then-spawn-then-insert (which spans `cmd.spawn()` and
+    /// Per-id "spawn in progress" set. `try_claim_start` claims an id here before
+    /// the check-then-spawn-then-insert (which spans `cmd.spawn()` and
     /// several awaits), so two concurrent starts of the SAME script — desktop
     /// double-click, a remote `POST /processes/:id` racing a manual start, the
     /// scheduler racing a user start — can't both spawn a child and have the
@@ -212,9 +213,9 @@ pub struct ProcessManager {
 }
 
 /// RAII claim for `ProcessManager::spawn_in_flight`. Removing the id on drop
-/// guarantees the slot is released on every `spawn_inner` exit path (early
-/// `?`, error, or success).
-struct SpawnGuard {
+/// guarantees the slot is released on every way out of a start (early `?`,
+/// error, or success).
+pub(crate) struct SpawnGuard {
     set: Arc<DashMap<String, ()>>,
     id: String,
 }
@@ -282,16 +283,53 @@ impl ProcessManager {
     }
 
     pub async fn spawn(&self, script: &Script, cwd: Option<String>) -> Result<u32, String> {
+        let claim = self.try_claim_start(&script.id)?;
         self.clone()
-            .spawn_inner(script.clone(), cwd, Arc::new(AtomicU32::new(0)), None)
+            .spawn_inner(claim, script.clone(), cwd, Arc::default(), None)
             .await
     }
 
+    /// Claim the start of `id`. Until the claim is dropped nothing else starts
+    /// this script, and quitting waits for it.
+    fn try_claim_start(&self, id: &str) -> Result<SpawnGuard, String> {
+        // Check-then-insert under the DashMap shard lock.
+        match self.spawn_in_flight.entry(id.to_string()) {
+            Entry::Occupied(_) => Err(format!("start already in progress: {id}")),
+            Entry::Vacant(slot) => {
+                slot.insert(());
+                Ok(SpawnGuard {
+                    set: Arc::clone(&self.spawn_in_flight),
+                    id: id.to_string(),
+                })
+            }
+        }
+    }
+
+    /// The same for a start that replaces whatever is there: it waits for one
+    /// that is under way.
+    pub(crate) async fn claim_start(&self, id: &str) -> SpawnGuard {
+        loop {
+            if let Ok(claim) = self.try_claim_start(id) {
+                return claim;
+            }
+            tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
+        }
+    }
+
+    /// End the run of `id` that is there. The caller has claimed the start of
+    /// the next one. `restart_of`: see `spawn_inner`.
+    pub(crate) async fn make_way(&self, id: &str, restart_of: Option<u64>) -> Result<(), String> {
+        if self.procs.contains_key(id) {
+            // A start that is refused must not cut short a stop that is under way.
+            self.check_start(id, restart_of)?;
+            // Ensure previous instance is fully exited before respawning (UNI-2).
+            self.kill(id).await?;
+        }
+        self.check_start(id, restart_of)
+    }
+
     /// Why a run must not start now, if so. `restart_of`: see `spawn_inner`.
-    ///
-    /// Ask before ending a previous run: refusing a start must not cut short a
-    /// stop that is under way.
-    pub(crate) fn check_start(&self, id: &str, restart_of: Option<u64>) -> Result<(), String> {
+    fn check_start(&self, id: &str, restart_of: Option<u64>) -> Result<(), String> {
         if self.quitting.load(Ordering::SeqCst) {
             return Err("procman is quitting".into());
         }
@@ -301,28 +339,42 @@ impl ProcessManager {
         Ok(())
     }
 
-    /// Become the owner of a run that has just started. On an error the caller
-    /// must end it, because nobody else knows about it.
+    /// Become the owner of a run that has just started. If it is refused, it is
+    /// ended, because nobody else knows about it; the caller still reaps it.
     fn track(&self, id: &str, run: Managed, restart_of: Option<u64>) -> Result<(), String> {
         // Locks the id: a stop that comes while the run starts has either
         // cancelled the restart already, or finds the run after this.
         let slot = self.procs.entry(id.to_string());
-        if matches!(&slot, Entry::Occupied(run) if run.get().status == RuntimeStatus::Running) {
-            return Err(format!("script already running: {id}"));
+        let accepted = match &slot {
+            Entry::Occupied(other) if other.get().status == RuntimeStatus::Running => {
+                Err(format!("script already running: {id}"))
+            }
+            _ => self.check_start(id, restart_of),
+        };
+        if accepted.is_err() {
+            unsafe {
+                libc::killpg(run.pid as i32, libc::SIGKILL);
+            }
+            return accepted;
         }
-        self.check_start(id, restart_of)?;
         self.restarts.remove(id);
         self.pid_index.insert(run.pid, id.to_string());
         slot.insert(run);
         Ok(())
     }
 
-    /// Whether the script starts again when it crashes, from now on. `false`
-    /// also cancels the restart that a crashed script is waiting for.
-    pub fn set_auto_restart(&self, id: &str, on: bool) {
-        match self.procs.entry(id.to_string()) {
-            Entry::Occupied(run) => run.get().auto_restart.store(on, Ordering::SeqCst),
-            Entry::Vacant(_) if !on => drop(self.restarts.remove(id)),
+    /// The auto-restart setting of `script` was saved. It also counts for the
+    /// run that is there, and cancels the restart that a crashed one waits for.
+    pub fn auto_restart_saved(&self, script: &Script) {
+        match self.procs.entry(script.id.clone()) {
+            Entry::Occupied(run) => {
+                if let Some(next) = &run.get().restarts_as {
+                    let mut next = next.lock().unwrap();
+                    next.auto_restart = script.auto_restart;
+                    next.auto_restart_policy = script.auto_restart_policy.clone();
+                }
+            }
+            Entry::Vacant(_) if !script.auto_restarts() => drop(self.restarts.remove(&script.id)),
             Entry::Vacant(_) => {}
         }
     }
@@ -330,45 +382,17 @@ impl ProcessManager {
     /// Inner spawn with shared restart_count for auto-restart bookkeeping.
     /// Takes all arguments by value so the returned future is `Send + 'static`,
     /// safe for recursive auto-restart via tokio::spawn. An automatic restart
-    /// passes the generation of the run that crashed as `restart_of`.
+    /// passes the generation of the run that crashed as `restart_of`. The claim
+    /// on the start is held until this returns.
     async fn spawn_inner(
         self,
+        _claim: SpawnGuard,
         script: Script,
         cwd: Option<String>,
         restart_count: Arc<AtomicU32>,
         restart_of: Option<u64>,
     ) -> Result<u32, String> {
-        // Claim a per-id spawn slot atomically (check-then-insert under the
-        // DashMap shard lock, released before any await) so a concurrent start
-        // of the same script can't race past the contains_key/insert window
-        // below and orphan our child. The guard wraps the ENTIRE body —
-        // including the kill() below — so a concurrent caller serializes behind
-        // this start instead of racing it. Released on drop (every exit path).
-        let _spawn_guard = {
-            match self.spawn_in_flight.entry(script.id.clone()) {
-                Entry::Occupied(_) => {
-                    return Err(format!("start already in progress: {}", script.id));
-                }
-                Entry::Vacant(v) => {
-                    v.insert(());
-                }
-            }
-            SpawnGuard {
-                set: Arc::clone(&self.spawn_in_flight),
-                id: script.id.clone(),
-            }
-        };
-
-        self.check_start(&script.id, restart_of)?;
-
-        // Ensure previous instance is fully exited before respawning (UNI-2).
-        // A run that is there when a restart is due has replaced it.
-        if self.procs.contains_key(&script.id) {
-            if restart_of.is_some() {
-                return Err(format!("the restart was cancelled: {}", script.id));
-            }
-            self.kill(&script.id).await?;
-        }
+        self.make_way(&script.id, restart_of).await?;
 
         let command_line = command_line_for_script(&script, cwd.as_deref());
         let mut cmd = Command::new("/bin/zsh");
@@ -388,7 +412,7 @@ impl ProcessManager {
         let log_buffer = Arc::new(Mutex::new(LogBuffer::new(cap.max(100))));
         let killed = Arc::new(AtomicBool::new(false));
         let exited = Arc::new(AtomicBool::new(false));
-        let auto_restart = Arc::new(AtomicBool::new(script.auto_restarts()));
+        let restarts_as = Arc::new(Mutex::new(script.clone()));
 
         let stdout = child.stdout.take().ok_or("no stdout")?;
         let stderr = child.stderr.take().ok_or("no stderr")?;
@@ -409,12 +433,9 @@ impl ProcessManager {
             log_buffer: Arc::clone(&log_buffer),
             killed_by_user: Arc::clone(&killed),
             exited: Arc::clone(&exited),
-            auto_restart: Arc::clone(&auto_restart),
+            restarts_as: Some(Arc::clone(&restarts_as)),
         };
         if let Err(e) = self.track(&script.id, run, restart_of) {
-            unsafe {
-                libc::killpg(pid as i32, libc::SIGKILL);
-            }
             let _ = child.wait().await;
             return Err(e);
         }
@@ -463,12 +484,7 @@ impl ProcessManager {
         let killed_for_watcher = Arc::clone(&killed);
         let exited_for_watcher = Arc::clone(&exited);
         let pm_clone = self.clone();
-        let script_clone = script.clone();
         let cwd_clone = cwd.clone();
-        // v3: auto-restart policy (structured) takes precedence over the
-        // legacy `auto_restart` bool. `None` + legacy bool true keeps the
-        // old behaviour (exp backoff, no retry ceiling, no jitter).
-        let policy: Option<AutoRestartPolicy> = script.auto_restart_policy.clone();
         tokio::spawn(async move {
             let exit = child.wait().await;
             while pm_clone.is_finishing(&id) {
@@ -503,9 +519,9 @@ impl ProcessManager {
             //   - respawn scheduled  → remove entry (fresh buffer replaces it)
             //   - terminal crash     → retain entry as Crashed (logs survive)
             //   - stop / user-kill   → remove entry (unchanged)
-            let crash_eligible = auto_restart.load(Ordering::SeqCst)
-                && status == RuntimeStatus::Crashed
-                && !user_killed;
+            let next = restarts_as.lock().unwrap().clone();
+            let crash_eligible =
+                next.auto_restarts() && status == RuntimeStatus::Crashed && !user_killed;
             let mut attempt_for_restart: Option<u32> = None;
             let delay_ms: Option<u64> = if crash_eligible {
                 // Flapping window: if THIS incarnation stayed up for a stable
@@ -517,7 +533,10 @@ impl ProcessManager {
                     restart_count.store(0, Ordering::SeqCst);
                 }
                 let attempt = restart_count.fetch_add(1, Ordering::SeqCst) + 1;
-                let computed = match &policy {
+                // v3: auto-restart policy (structured) takes precedence over the
+                // legacy `auto_restart` bool. `None` + legacy bool true keeps the
+                // old behaviour (exp backoff, no retry ceiling, no jitter).
+                let computed = match &next.auto_restart_policy {
                     Some(p) => match compute_restart_delay_policy(p, attempt, |jmax| {
                         rand::thread_rng().gen_range(0..=jmax)
                     }) {
@@ -574,11 +593,13 @@ impl ProcessManager {
                 EntryDisposition::Remove => {
                     // Respawn-scheduling crash, clean stop, or user-kill:
                     // drop the entry iff it still matches this generation. A
-                    // restart takes its place in the same step, unless a stop
-                    // came in since `crash_eligible` was read.
+                    // restart takes its place in the same step, unless it was
+                    // stopped or turned off since `crash_eligible` was read.
                     procs.remove_if(&id, |_, m| {
                         let ours = m.generation == generation;
-                        if ours && delay_ms.is_some() && auto_restart.load(Ordering::SeqCst) {
+                        let wanted = !killed_for_watcher.load(Ordering::SeqCst)
+                            && restarts_as.lock().unwrap().auto_restarts();
+                        if ours && delay_ms.is_some() && wanted {
                             restarts.insert(id.clone(), generation);
                         }
                         ours
@@ -635,7 +656,7 @@ impl ProcessManager {
 
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
 
-                pm_clone.schedule_auto_restart(script_clone, cwd_clone, restart_count, generation);
+                pm_clone.schedule_auto_restart(next, cwd_clone, restart_count, generation);
             }
         });
 
@@ -653,7 +674,11 @@ impl ProcessManager {
     ) {
         tokio::spawn(async move {
             let id = script.id.clone();
-            let restarted = self.spawn_inner(script, cwd, restart_count, Some(crashed));
+            let restarted = async {
+                let claim = self.try_claim_start(&id)?;
+                self.spawn_inner(claim, script, cwd, restart_count, Some(crashed))
+                    .await
+            };
             if let Err(e) = restarted.await {
                 log::info!("[auto-restart] {id} skipped: {e}");
             }
@@ -697,29 +722,30 @@ impl ProcessManager {
 
     pub async fn kill_with_timeout(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
         let timeout_ms = clamp_shutdown_timeout_ms(timeout_ms);
-        // First, so that a crashed script that is not running right now does
-        // not come back either.
-        self.set_auto_restart(id, false);
-        let (pid, killed_flag, exited_flag, generation) = {
-            let Some(m) = self.procs.get(id) else {
-                emit_shutdown(
-                    &self.app,
-                    id,
-                    ShutdownPhase::NotRunning,
-                    None,
-                    0,
-                    timeout_ms,
-                );
-                return Ok(()); // Already gone — nothing to do.
-            };
-            (
-                m.pid,
-                Arc::clone(&m.killed_by_user),
-                Arc::clone(&m.exited),
-                m.generation,
-            )
+        // Locks the id: the watcher of a run that has just crashed either finds
+        // the mark and does not restart it, or has put it in `restarts`.
+        let run = match self.procs.entry(id.to_string()) {
+            Entry::Occupied(run) => {
+                let run = run.get();
+                run.killed_by_user.store(true, Ordering::SeqCst);
+                Some((run.pid, Arc::clone(&run.exited), run.generation))
+            }
+            Entry::Vacant(_) => {
+                self.restarts.remove(id);
+                None
+            }
         };
-        killed_flag.store(true, Ordering::SeqCst);
+        let Some((pid, exited_flag, generation)) = run else {
+            emit_shutdown(
+                &self.app,
+                id,
+                ShutdownPhase::NotRunning,
+                None,
+                0,
+                timeout_ms,
+            );
+            return Ok(()); // Already gone — nothing to do.
+        };
         emit_shutdown(
             &self.app,
             id,
@@ -864,8 +890,11 @@ impl ProcessManager {
         if !script.ports.is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         }
+        // Waits: an automatic restart that was just being made has been
+        // cancelled by the stop, but still has to give way.
+        let claim = self.claim_start(&script.id).await;
         self.clone()
-            .spawn_inner(script.clone(), cwd, Arc::new(AtomicU32::new(0)), None)
+            .spawn_inner(claim, script.clone(), cwd, Arc::default(), None)
             .await
     }
 
@@ -880,10 +909,9 @@ impl ProcessManager {
     /// (`child.wait()`) lives in `PtyManager`'s thread, which calls
     /// [`notify_pty_exit`] on termination.
     ///
-    /// Double-run guard: if an entry for `script_id` is already live we return
-    /// `Err` so the caller never lets the same script bind ports twice (once
-    /// piped, once pty). The caller's contract is to `kill(script_id)` and
-    /// retry, giving a uniform stop+restart.
+    /// The caller holds the claim on the start and has ended the previous run
+    /// ([`make_way`]), so the same script never binds its ports twice (once
+    /// piped, once pty). On `Err` the child has been ended.
     ///
     /// Returns `(generation, killed_by_user, exited)` so the PtyManager thread
     /// can pass the matching `generation` to `notify_pty_exit` (generation
@@ -915,11 +943,9 @@ impl ProcessManager {
             log_buffer: Arc::new(Mutex::new(LogBuffer::new(cap.max(100)))),
             killed_by_user: Arc::clone(&killed),
             exited: Arc::clone(&exited),
-            // The user drives the terminal: it never restarts by itself.
-            auto_restart: Arc::new(AtomicBool::new(false)),
+            // The user drives the terminal.
+            restarts_as: None,
         };
-        // Double-run guard: refuses if a live entry already owns this id. The
-        // caller kills + retries for a uniform restart.
         self.track(script_id, run, None)?;
         self.runtime_store.mark_running(script_id, true).await;
 
@@ -1121,17 +1147,13 @@ impl ProcessManager {
     /// pid_index / buffer. A crashed script that waits for its restart has no
     /// entry; its restart is cancelled.
     pub fn dismiss(&self, id: &str) {
-        if self.is_live(id) {
-            return;
-        }
-        self.set_auto_restart(id, false);
-        // Only remove if still non-Running (status can't transition back to
-        // Running without a fresh spawn, which would re-insert a new entry).
-        let dismissed = self
-            .procs
-            .remove_if(id, |_, m| m.status != RuntimeStatus::Running);
-        if let Some((_, m)) = dismissed {
-            self.pid_index.remove(&m.pid);
+        match self.procs.entry(id.to_string()) {
+            Entry::Occupied(run) if run.get().status == RuntimeStatus::Running => {}
+            Entry::Occupied(run) => {
+                self.pid_index.remove(&run.get().pid);
+                run.remove();
+            }
+            Entry::Vacant(_) => drop(self.restarts.remove(id)),
         }
     }
 
@@ -1156,6 +1178,13 @@ impl ProcessManager {
             stops.spawn(async move { pm.kill_with_timeout(&id, timeout_ms).await });
         }
         while stops.join_next().await.is_some() {}
+        // A start that was under way is refused, but it may have started its
+        // program already and has to end it before procman is gone.
+        let mut waited = 0u64;
+        while waited < timeout_ms && !self.spawn_in_flight.is_empty() {
+            tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
+            waited += KILL_POLL_INTERVAL_MS;
+        }
     }
 
     /// v3 고도화 6: Graceful shutdown ordering.
@@ -1738,7 +1767,8 @@ mod tests {
         let cancelled = Some(1);
 
         let pm = lab.pm.clone();
-        let restart = pm.spawn_inner(script, lab.cwd(), Arc::default(), cancelled);
+        let claim = pm.claim_start("api").await;
+        let restart = pm.spawn_inner(claim, script, lab.cwd(), Arc::default(), cancelled);
 
         assert!(restart.await.is_err());
         tokio::time::sleep(Duration::from_millis(500)).await;
@@ -1754,46 +1784,12 @@ mod tests {
         let cancelled = Some(99);
 
         let pm = lab.pm.clone();
-        let restart = pm.spawn_inner(script, lab.cwd(), Arc::default(), cancelled);
+        let claim = pm.claim_start("api").await;
+        let restart = pm.spawn_inner(claim, script, lab.cwd(), Arc::default(), cancelled);
 
         assert!(restart.await.is_err());
         assert!(lab.pm.is_live("api"), "the run started by hand was ended");
         assert_eq!(lab.pm.script_id_by_pid(by_hand).as_deref(), Some("api"));
-    }
-
-    /// A start of `api` that is just being made and takes another 200 ms.
-    async fn start_under_way(pm: &ProcessManager) {
-        pm.spawn_in_flight.insert("api".into(), ());
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        pm.spawn_in_flight.remove("api");
-    }
-
-    /// If that was an automatic restart, the stop has cancelled it, and nothing else would run.
-    #[tokio::test]
-    async fn restarting_by_hand_waits_for_a_start_that_is_under_way() {
-        let lab = crate::test_support::Lab::new();
-        let script = lab.script("api", "sleep 30");
-
-        let ((), restarted) = tokio::join!(
-            start_under_way(&lab.pm),
-            lab.pm.restart_with_timeout(&script, lab.cwd(), 1000)
-        );
-
-        assert!(restarted.is_ok(), "{restarted:?}");
-        assert!(lab.pm.is_live("api"));
-    }
-
-    /// It is refused, but it may have started its program already, and has to end that.
-    #[tokio::test]
-    async fn quitting_waits_for_a_start_that_is_under_way() {
-        let lab = crate::test_support::Lab::new();
-
-        let ((), still_starting) = tokio::join!(start_under_way(&lab.pm), async {
-            lab.pm.kill_all_with_timeout(1000).await;
-            lab.pm.spawn_in_flight.contains_key("api")
-        });
-
-        assert!(!still_starting);
     }
 
     /// Nobody else knows about it, and not every program ends when its terminal hangs up.

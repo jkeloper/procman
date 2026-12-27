@@ -10,6 +10,8 @@ use crate::state::AppState;
 use crate::test_support::{port, save_in_editor, server_command, wait_until, Lab};
 use crate::types::{AutoRestartPolicy, LogStream, Script};
 use serde_json::json;
+use std::cell::Cell;
+use std::future::Future;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
@@ -641,6 +643,17 @@ async fn dismissing_a_script_that_waits_for_its_restart_keeps_it_stopped() {
     assert_eq!(starts(&lab), 1);
 }
 
+#[tokio::test]
+async fn dismissing_leaves_a_running_script_alone() {
+    let lab = Lab::new();
+    let script = lab.script("api", "sleep 30");
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+
+    lab.pm.dismiss("api");
+
+    assert!(lab.pm.is_live("api"));
+}
+
 /// The restart that was waiting before the manual start must not come back after the stop.
 #[tokio::test]
 async fn stopping_a_script_started_by_hand_while_it_waited_keeps_it_stopped() {
@@ -690,6 +703,43 @@ async fn a_run_in_a_terminal_replaces_the_one_that_is_running() {
         "nothing runs now: the new run started before the first one was gone"
     );
     assert!(lab.pm.is_live("db"));
+}
+
+/// Do `action` while another start of `api` is just being made, for example an automatic restart.
+/// Whether it waited for that.
+async fn waits_for_a_start(lab: &Lab, action: impl Future<Output = ()>) -> bool {
+    let finished = Cell::new(false);
+    let start = async {
+        let _claim = lab.pm.claim_start("api").await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        finished.set(true);
+    };
+    let action = async {
+        action.await;
+        finished.get()
+    };
+    tokio::join!(start, action).1
+}
+
+/// A restart must not be refused because of it, a terminal must not start a second run, and
+/// quitting must not leave its program behind.
+#[tokio::test]
+async fn restarting_opening_a_terminal_and_quitting_wait_for_a_start_that_is_under_way() {
+    let lab = Lab::new();
+    let script = lab.script("api", "sleep 30");
+    let state = lab.state(lab.config(vec![script.clone()]));
+
+    let restart = async {
+        let restart = lab.pm.restart_with_timeout(&script, lab.cwd(), 1000);
+        restart.await.unwrap();
+    };
+    assert!(waits_for_a_start(&lab, restart).await, "restart");
+    let terminal = async {
+        start_in_terminal(&lab, &state, "api").await.unwrap();
+    };
+    assert!(waits_for_a_start(&lab, terminal).await, "terminal");
+    let quit = stop_all_scripts(&state, &lab.pm);
+    assert!(waits_for_a_start(&lab, quit).await, "quit");
 }
 
 #[tokio::test]
