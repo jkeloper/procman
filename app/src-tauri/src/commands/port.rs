@@ -97,8 +97,7 @@ impl PortOwnershipCache {
             if pid_owner.contains_key(&pid) {
                 continue;
             }
-            let ours = |o: &Origin| o.is_this_procman() || o.is_left_behind();
-            let Some(origin) = Origin::of(pid).filter(ours) else {
+            let Some(origin) = Origin::of(pid).filter(is_ours) else {
                 continue;
             };
             let Some(root) = roots.iter().find(|r| r.script_id == origin.script_id) else {
@@ -114,12 +113,7 @@ impl PortOwnershipCache {
             // by hand, in turn.
             let runs_for_somebody_else = collect_owned_pids(pid, &pid_pgid, &children)
                 .into_iter()
-                .any(|below| match Origin::of(below) {
-                    Some(o) => o.script_id != origin.script_id || !ours(&o),
-                    // A server's own helpers often have no proof either, nor has a worker that
-                    // has just ended.
-                    None => listening.contains(&below) && ProcessIdentity::of(below).is_some(),
-                });
+                .any(|below| is_somebody_elses(below, &origin.script_id, &listening));
             if !runs_for_somebody_else {
                 pid_owner.insert(pid, (root.project_id.clone(), root.script_id.clone()));
             }
@@ -460,6 +454,20 @@ fn process_ownership_maps(text: &str) -> (HashMap<u32, u32>, HashMap<u32, Vec<u3
         }
     }
     (pid_pgid, children)
+}
+
+fn is_ours(origin: &Origin) -> bool {
+    origin.is_this_procman() || origin.is_left_behind()
+}
+
+/// Whether another script or the user started what runs below a script's daemon.
+fn is_somebody_elses(pid: u32, script_id: &str, listening: &HashSet<u32>) -> bool {
+    match Origin::of(pid) {
+        Some(origin) => origin.script_id != script_id || !is_ours(&origin),
+        // A server's own helpers often have no proof either, nor has a worker that has ended since
+        // the ports were looked up.
+        None => listening.contains(&pid) && ProcessIdentity::of(pid).is_some(),
+    }
 }
 
 fn collect_owned_pids(
@@ -1061,6 +1069,15 @@ mod tests {
         let owners = PortOwnershipCache::build(&ports, &[root]);
 
         assert!(owners.owned_by_script(daemon, "web"));
+    }
+
+    #[test]
+    fn a_worker_that_is_gone_is_not_somebody_elses() {
+        let mut worker = Command::new("true").spawn().unwrap();
+        worker.wait().unwrap();
+        let listening = HashSet::from([worker.id()]);
+
+        assert!(!is_somebody_elses(worker.id(), "web", &listening));
     }
 
     #[test]
