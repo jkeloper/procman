@@ -116,8 +116,9 @@ impl PortOwnershipCache {
                 .into_iter()
                 .any(|below| match Origin::of(below) {
                     Some(o) => o.script_id != origin.script_id || !ours(&o),
-                    // A server's own helpers often have no proof either.
-                    None => listening.contains(&below),
+                    // A server's own helpers often have no proof either, nor has a worker that
+                    // has just ended.
+                    None => listening.contains(&below) && ProcessIdentity::of(below).is_some(),
                 });
             if !runs_for_somebody_else {
                 pid_owner.insert(pid, (root.project_id.clone(), root.script_id.clone()));
