@@ -73,15 +73,15 @@ impl Origin {
     /// anybody: a Gradle daemon and VS Code give what they run the environment of whoever asked,
     /// so a server without the variable was started by hand.
     pub(crate) fn of(pid: u32) -> Option<Self> {
-        let parent = |pid: &u32| Some(Process::of(*pid)?.parent);
-        let up_to_procman: Vec<u32> = std::iter::successors(Some(pid), parent)
-            .take_while(|pid| *pid > 1 && *pid != std::process::id())
+        let parent = |process: &Process| Process::of(process.parent);
+        let up_to_procman: Vec<Process> = std::iter::successors(Process::of(pid), parent)
+            .take_while(|process| process.pid > 1 && process.pid != std::process::id())
             .collect();
-        if up_to_procman.iter().any(|pid| is_shell_job(*pid)) {
+        if up_to_procman.iter().any(is_shell_job) {
             return None;
         }
         let mut lacks_the_variable = false;
-        for pid in up_to_procman {
+        for Process { pid, .. } in up_to_procman {
             let args = read_args_and_env(pid).unwrap_or_default();
             if let Some(origin) = variable(&args, STARTED_BY).and_then(Self::parse) {
                 return (!lacks_the_variable || !takes_requests(pid)).then_some(origin);
@@ -116,6 +116,7 @@ impl Origin {
 /// What macOS tells about every process. Of one that belongs to another user it tells no more, and
 /// `screen` puts one between itself and what it runs: `login`, which belongs to root.
 struct Process {
+    pid: u32,
     parent: u32,
     group: u32,
     terminal: u32,
@@ -134,6 +135,7 @@ impl Process {
         let info = sysctl(mib, 648)?;
         let field = |offset| Some(u32::from_ne_bytes(*info.get(offset..)?.first_chunk()?));
         Some(Self {
+            pid,
             ignored_signals: field(232)?, // kp_proc.p_sigignore
             parent: field(560)?,          // kp_eproc.e_ppid
             group: field(564)?,           // kp_eproc.e_pgid
@@ -150,22 +152,20 @@ impl Process {
 /// process group. Editors and tmux hand the environment they were started with on to such shells,
 /// so there it does not tell who started something. The terminals that procman gives its scripts
 /// do not count, nor does the one that procman itself has while it is being developed.
-fn is_shell_job(pid: u32) -> bool {
-    let Some(process) = Process::of(pid) else {
-        return false;
-    };
+fn is_shell_job(process: &Process) -> bool {
     let session_of = |pid| unsafe { libc::getsid(pid as c_int) as u32 };
     let parent_of = |pid| Process::of(pid).map(|process| process.parent);
-    let (procman, session) = (std::process::id(), session_of(pid));
+    let (procman, session) = (std::process::id(), session_of(process.pid));
     let in_procmans_terminal =
-        session == session_of(procman) || parent_of(session) == Some(procman);
-    // The first group of a session comes with it. Tools that restart a server, such as air, make
-    // groups as well. If whoever made one is gone, it may have been a shell.
-    let made_by_a_shell = |group| {
-        let maker = parent_of(group).filter(|maker| *maker != 1);
-        group != session && maker.and_then(is_interactive_shell).unwrap_or(true)
-    };
-    process.terminal != NO_TERMINAL && !in_procmans_terminal && made_by_a_shell(process.group)
+        || session == session_of(procman) || parent_of(session) == Some(procman);
+    // The first group of a session comes with it.
+    if process.terminal == NO_TERMINAL || process.group == session || in_procmans_terminal() {
+        return false;
+    }
+    // Tools that restart a server, such as air, make groups as well. If whoever made this one is
+    // gone, it may have been a shell.
+    let maker = parent_of(process.group).filter(|maker| *maker != 1);
+    maker.and_then(is_interactive_shell).unwrap_or(true)
 }
 
 /// Such a shell ignores both of these signals (measured: zsh, bash, sh, dash and tcsh; ksh handles
