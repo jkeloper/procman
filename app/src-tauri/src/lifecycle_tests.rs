@@ -805,6 +805,7 @@ async fn a_script_that_is_stopped_in_its_terminal_is_not_offered_at_the_next_lau
 
     terminal.stop(&lab).await.unwrap();
 
+    assert!(!lab.pm.is_live("web"));
     assert_eq!(offered().await, [""; 0]);
 }
 
