@@ -1,4 +1,5 @@
-use crate::process::{command_line_for_script, ProcessManager};
+use crate::events::UiEvents;
+use crate::process::{command_line_for_script, script_env, ProcessManager};
 use crate::state::AppState;
 use dashmap::DashMap;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
@@ -7,7 +8,6 @@ use std::collections::VecDeque;
 use std::io::{Read, Write};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
 use uuid::Uuid;
 
 const PTY_BUFFER_LIMIT: usize = 2_000;
@@ -54,11 +54,11 @@ struct PtySession {
 #[derive(Clone)]
 pub struct PtyManager {
     sessions: Arc<DashMap<String, Arc<PtySession>>>,
-    app: AppHandle,
+    app: UiEvents,
 }
 
 impl PtyManager {
-    pub fn new(app: AppHandle) -> Self {
+    pub fn new(app: UiEvents) -> Self {
         Self {
             sessions: Arc::new(DashMap::new()),
             app,
@@ -188,9 +188,9 @@ impl PtyManager {
         let mut cmd = CommandBuilder::new("/bin/zsh");
         cmd.args(["-l", "-c", &command_line]);
         cmd.cwd(cwd);
-        cmd.env("FORCE_COLOR", "1");
-        cmd.env("CLICOLOR_FORCE", "1");
-        cmd.env("TERM", "xterm-256color");
+        for (name, value) in script_env() {
+            cmd.env(name, value);
+        }
 
         let mut child = pair
             .slave

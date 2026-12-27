@@ -8,6 +8,7 @@
 //     removing a newly-inserted entry when the user restarts a script.
 //     Kill waits for the watcher to observe exit BEFORE allowing respawn.
 
+use crate::events::UiEvents;
 use crate::log_buffer::{LogBuffer, LogLine};
 use crate::runtime_state::RuntimeStore;
 use crate::types::{
@@ -21,7 +22,6 @@ use std::sync::{
     Arc, Mutex,
 };
 use std::time::Duration;
-use tauri::{AppHandle, Emitter};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::process::{ChildStderr, ChildStdout, Command};
 
@@ -188,7 +188,7 @@ pub struct ProcessManager {
     pid_index: Arc<DashMap<u32, String>>,
     generation_counter: Arc<AtomicU64>,
     log_capacity: Arc<AtomicU64>,
-    app: AppHandle,
+    app: UiEvents,
     /// WS5: backend ownership of `last_running`. `spawn_inner` marks
     /// running=true here (covering start/group/remote/auto-restart/restore),
     /// and the user-explicit stop paths + clean self-exit mark false. The
@@ -220,7 +220,7 @@ impl Drop for SpawnGuard {
 }
 
 impl ProcessManager {
-    pub fn new(app: AppHandle, runtime_store: Arc<RuntimeStore>) -> Self {
+    pub fn new(app: UiEvents, runtime_store: Arc<RuntimeStore>) -> Self {
         Self {
             procs: Arc::new(DashMap::new()),
             pid_index: Arc::new(DashMap::new()),
@@ -323,9 +323,7 @@ impl ProcessManager {
         cmd.args(["-l", "-c", &command_line])
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .env("FORCE_COLOR", "1")
-            .env("CLICOLOR_FORCE", "1")
-            .env("TERM", "xterm-256color")
+            .envs(script_env())
             .process_group(0);
         if let Some(ref d) = cwd {
             cmd.current_dir(d);
@@ -1150,6 +1148,9 @@ impl ProcessManager {
     /// reconcile pid/command. Missing pids (process gone) simply drop
     /// out of the payload, which the FE interprets as "no metrics".
     pub fn start_metrics_broadcaster(self) {
+        let Some(app) = self.app.app().cloned() else {
+            return;
+        };
         if METRICS_BROADCASTER_STARTED.set(()).is_err() {
             log::debug!("metrics broadcaster already running — skipping duplicate");
             return;
@@ -1176,7 +1177,7 @@ impl ProcessManager {
                         if let Err(e) = self.app.emit("process://metrics", &snapshots) {
                             log::warn!("process://metrics emit failed: {e}");
                         }
-                        crate::commands::runtime::emit_runtime_metrics_delta(&self.app, &snapshots);
+                        crate::commands::runtime::emit_runtime_metrics_delta(&app, &snapshots);
                     }
                     continue;
                 }
@@ -1188,10 +1189,19 @@ impl ProcessManager {
                 if let Err(e) = self.app.emit("process://metrics", &snapshots) {
                     log::warn!("process://metrics emit failed: {e}");
                 }
-                crate::commands::runtime::emit_runtime_metrics_delta(&self.app, &snapshots);
+                crate::commands::runtime::emit_runtime_metrics_delta(&app, &snapshots);
             }
         });
     }
+}
+
+/// Environment every script gets on top of procman's own, piped or in a terminal.
+pub(crate) fn script_env() -> Vec<(&'static str, String)> {
+    vec![
+        ("FORCE_COLOR", "1".into()),
+        ("CLICOLOR_FORCE", "1".into()),
+        ("TERM", "xterm-256color".into()),
+    ]
 }
 
 pub(crate) fn command_line_for_script(script: &Script, cwd: Option<&str>) -> String {
@@ -1268,12 +1278,7 @@ fn sample_metrics(pids: &[u32]) -> std::collections::HashMap<u32, (f32, u64)> {
     out
 }
 
-fn spawn_reader_stdout(
-    stdout: ChildStdout,
-    id: String,
-    buf: Arc<Mutex<LogBuffer>>,
-    app: AppHandle,
-) {
+fn spawn_reader_stdout(stdout: ChildStdout, id: String, buf: Arc<Mutex<LogBuffer>>, app: UiEvents) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
         loop {
@@ -1304,12 +1309,7 @@ fn spawn_reader_stdout(
     });
 }
 
-fn spawn_reader_stderr(
-    stderr: ChildStderr,
-    id: String,
-    buf: Arc<Mutex<LogBuffer>>,
-    app: AppHandle,
-) {
+fn spawn_reader_stderr(stderr: ChildStderr, id: String, buf: Arc<Mutex<LogBuffer>>, app: UiEvents) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stderr).lines();
         loop {
@@ -1398,17 +1398,19 @@ fn detect_venv_activation(cwd: &str) -> String {
     String::new()
 }
 
-fn emit_status(app: &AppHandle, evt: StatusEvent) {
+fn emit_status(app: &UiEvents, evt: StatusEvent) {
     let delay = match evt.status {
         RuntimeStatus::Running => Duration::from_millis(500),
         RuntimeStatus::Stopped | RuntimeStatus::Crashed => Duration::from_millis(150),
     };
     let _ = app.emit("process://status", evt);
-    crate::commands::runtime::schedule_runtime_ports_delta_emit(app, delay);
+    if let Some(app) = app.app() {
+        crate::commands::runtime::schedule_runtime_ports_delta_emit(app, delay);
+    }
 }
 
 fn emit_shutdown(
-    app: &AppHandle,
+    app: &UiEvents,
     id: &str,
     phase: ShutdownPhase,
     pid: Option<u32>,

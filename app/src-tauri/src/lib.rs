@@ -18,6 +18,7 @@ mod cloudflared;
 mod commands;
 mod config_store;
 mod crash_log;
+mod events;
 mod log_buffer;
 mod log_storage;
 mod process;
@@ -31,6 +32,7 @@ mod watcher;
 
 // Spike modules retained as reference for Sprint 2-3.
 
+use events::UiEvents;
 use process::ProcessManager;
 use runtime_state::RuntimeStore;
 use state::AppState;
@@ -82,7 +84,8 @@ pub fn run() {
             // clear on user-stop / clean self-exit). The store is already
             // `manage`d above; this just hands a clone to the PM.
             let rs_for_pm = app.state::<Arc<RuntimeStore>>().inner().clone();
-            let pm = ProcessManager::new(app.handle().clone(), rs_for_pm);
+            let ui = UiEvents::new(app.handle().clone());
+            let pm = ProcessManager::new(ui.clone(), rs_for_pm);
             // Apply log capacity from settings (best-effort, non-blocking).
             if let Some(state) = app.try_state::<Arc<AppState>>() {
                 if let Ok(cfg) = state.config.try_lock() {
@@ -92,12 +95,9 @@ pub fn run() {
             // Phase B Worker L: emit runtime metrics every 5s so the
             // frontend can drop its per-hook listProcesses polling.
             pm.clone().start_metrics_broadcaster();
-            scheduler::start_scheduler(
-                app.state::<Arc<AppState>>().inner().clone(),
-                pm.clone(),
-            );
+            scheduler::start_scheduler(app.state::<Arc<AppState>>().inner().clone(), pm.clone());
             app.manage(pm);
-            app.manage(commands::pty::PtyManager::new(app.handle().clone()));
+            app.manage(commands::pty::PtyManager::new(ui));
 
             // Remote server state (bearer token loaded from runtime_state).
             let rs = app.state::<Arc<RuntimeStore>>().inner().clone();
@@ -130,14 +130,19 @@ pub fn run() {
             // Tunnel recovery: re-map running cloudflared processes to
             // scripts so the UI shows them without the user re-creating.
             {
-                let tunnel_state = app.state::<Arc<commands::tunnel::TunnelState>>().inner().clone();
+                let tunnel_state = app
+                    .state::<Arc<commands::tunnel::TunnelState>>()
+                    .inner()
+                    .clone();
                 let cfg_state = app.state::<Arc<AppState>>().inner().clone();
                 tauri::async_runtime::spawn(async move {
                     let running = match cloudflared::detect_running_cloudflared().await {
                         Ok(r) => r,
                         Err(_) => return,
                     };
-                    if running.is_empty() { return; }
+                    if running.is_empty() {
+                        return;
+                    }
                     let cfg = cfg_state.config.lock().await;
                     let mut script_ports: Vec<(String, u16)> = Vec::new();
                     for project in &cfg.projects {
@@ -148,8 +153,13 @@ pub fn run() {
                         }
                     }
                     drop(cfg);
-                    tunnel_state.recover_from_running(&running, &script_ports).await;
-                    log::info!("tunnel recovery: scanned {} cloudflared processes", running.len());
+                    tunnel_state
+                        .recover_from_running(&running, &script_ports)
+                        .await;
+                    log::info!(
+                        "tunnel recovery: scanned {} cloudflared processes",
+                        running.len()
+                    );
                 });
             }
 
@@ -174,48 +184,8 @@ pub fn run() {
                     if snap.last_running.is_empty() {
                         return;
                     }
-                    let cfg = cfg_state.config.lock().await;
-                    // (port, project_path, script_command)
-                    let mut ports_to_clean: Vec<(u16, String, String)> = Vec::new();
-                    for project in &cfg.projects {
-                        for script in &project.scripts {
-                            if snap.last_running.contains(&script.id) {
-                                // ports[] is the authoritative declared-port source.
-                                for spec in &script.ports {
-                                    ports_to_clean.push((
-                                        spec.number,
-                                        project.path.clone(),
-                                        script.command.clone(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    drop(cfg);
-                    for (port, project_path, script_command) in ports_to_clean {
-                        let holders: Vec<types::PortInfo> = match commands::port::list_ports().await {
-                            Ok(list) => list.into_iter().filter(|p| p.port == port).collect(),
-                            Err(_) => Vec::new(),
-                        };
-                        if holders.is_empty() {
-                            continue; // nothing to clean
-                        }
-                        let all_match = holders
-                            .iter()
-                            .all(|h| orphan_matches(h, &project_path, &script_command));
-                        if !all_match {
-                            for h in &holders {
-                                log::warn!(
-                                    "orphan cleanup: skipping :{} (pid {} cmd {:?}) — doesn't match project path {:?} or command {:?}",
-                                    port, h.pid, h.command, project_path, script_command
-                                );
-                            }
-                            continue;
-                        }
-                        if let Ok(()) = commands::port::kill_port(port).await {
-                            log::info!("orphan cleanup: freed port {port}");
-                        }
-                    }
+                    let cfg = cfg_state.config.lock().await.clone();
+                    free_orphaned_ports(&snap.last_running, &cfg).await;
                     // WS5: do NOT clear last_running here. Orphan *port*
                     // cleanup and the session-restore set are orthogonal, and
                     // since WS5 made last_running the authoritative restore
@@ -406,7 +376,10 @@ pub fn run() {
                         .filter(|s| s.status == process::RuntimeStatus::Running)
                         .collect();
                     if !snaps.is_empty() {
-                        log::info!("procman exiting — killing {} child process group(s)", snaps.len());
+                        log::info!(
+                            "procman exiting — killing {} child process group(s)",
+                            snaps.len()
+                        );
 
                         // Collect all descendant PIDs holding ports before
                         // killing groups. This catches detached processes
@@ -426,20 +399,27 @@ pub fn run() {
                                 .output()
                             {
                                 let ps_text = String::from_utf8_lossy(&ps_out.stdout);
-                                let mut child_set: std::collections::HashSet<u32> = all_pids.iter().copied().collect();
+                                let mut child_set: std::collections::HashSet<u32> =
+                                    all_pids.iter().copied().collect();
                                 // BFS: find all descendants of managed PIDs
                                 let mut changed = true;
                                 while changed {
                                     changed = false;
                                     for line in ps_text.lines() {
                                         let parts: Vec<&str> = line.split_whitespace().collect();
-                                        if parts.len() < 3 { continue; }
+                                        if parts.len() < 3 {
+                                            continue;
+                                        }
                                         let pid: u32 = parts[0].parse().unwrap_or(0);
                                         let ppid: u32 = parts[1].parse().unwrap_or(0);
                                         let pgid: u32 = parts[2].parse().unwrap_or(0);
-                                        if pid == 0 { continue; }
-                                        if !child_set.contains(&pid) &&
-                                           (child_set.contains(&ppid) || child_set.contains(&pgid)) {
+                                        if pid == 0 {
+                                            continue;
+                                        }
+                                        if !child_set.contains(&pid)
+                                            && (child_set.contains(&ppid)
+                                                || child_set.contains(&pgid))
+                                        {
                                             child_set.insert(pid);
                                             changed = true;
                                         }
@@ -472,6 +452,50 @@ pub fn run() {
                 }
             }
         });
+}
+
+/// Free the declared ports of the scripts that were running when procman last ended.
+async fn free_orphaned_ports(last_running: &[String], cfg: &types::AppConfig) {
+    // (port, project_path, script_command)
+    let mut ports_to_clean: Vec<(u16, String, String)> = Vec::new();
+    for project in &cfg.projects {
+        for script in &project.scripts {
+            if last_running.contains(&script.id) {
+                // ports[] is the authoritative declared-port source.
+                for spec in &script.ports {
+                    ports_to_clean.push((
+                        spec.number,
+                        project.path.clone(),
+                        script.command.clone(),
+                    ));
+                }
+            }
+        }
+    }
+    for (port, project_path, script_command) in ports_to_clean {
+        let holders: Vec<types::PortInfo> = match commands::port::list_ports().await {
+            Ok(list) => list.into_iter().filter(|p| p.port == port).collect(),
+            Err(_) => Vec::new(),
+        };
+        if holders.is_empty() {
+            continue; // nothing to clean
+        }
+        let all_match = holders
+            .iter()
+            .all(|h| orphan_matches(h, &project_path, &script_command));
+        if !all_match {
+            for h in &holders {
+                log::warn!(
+                    "orphan cleanup: skipping :{} (pid {} cmd {:?}) — doesn't match project path {:?} or command {:?}",
+                    port, h.pid, h.command, project_path, script_command
+                );
+            }
+            continue;
+        }
+        if let Ok(()) = commands::port::kill_port(port).await {
+            log::info!("orphan cleanup: freed port {port}");
+        }
+    }
 }
 
 /// H6: decide whether `holder` of a port is plausibly a leftover of our
