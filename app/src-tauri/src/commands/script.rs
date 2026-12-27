@@ -365,6 +365,14 @@ mod tests {
         assert_eq!(save(json!({ "schedule": null })).schedule, None);
     }
 
+    /// config.yaml is hand-edited, and the editor sends the time along when it switches off.
+    #[test]
+    fn a_schedule_with_a_broken_time_can_be_switched_off() {
+        let off = json!({ "enabled": false, "cron": "every night" });
+        let saved = save(json!({ "schedule": off })).schedule;
+        assert_eq!(serde_json::to_value(saved).unwrap(), off);
+    }
+
     #[test]
     fn emptying_the_env_file_is_saved() {
         assert_eq!(save(json!({ "envFile": null })).env_file, None);
