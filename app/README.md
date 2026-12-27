@@ -69,6 +69,8 @@ app/
         ├── types.rs                  # domain types (serde)
         ├── config_store.rs           # atomic YAML read/write
         ├── process.rs                # ProcessManager (spawn/kill/restart)
+        ├── origin.rs                 # tells which script started a process
+        ├── quit.rs                   # asks before quitting, then stops the scripts
         ├── log_buffer.rs             # 5000-line ring buffer + search
         ├── watcher.rs                # config.yaml FS watcher
         ├── state.rs                  # AppState
@@ -158,6 +160,8 @@ app/
         ├── types.rs                  # 도메인 타입 (serde)
         ├── config_store.rs           # atomic YAML read/write
         ├── process.rs                # ProcessManager (spawn/kill/restart)
+        ├── origin.rs                 # 어떤 스크립트가 띄운 프로세스인지 판별
+        ├── quit.rs                   # 종료 전에 묻고, 스크립트를 정지
         ├── log_buffer.rs             # 5000-line ring buffer + search
         ├── watcher.rs                # config.yaml FS watcher
         ├── state.rs                  # AppState
