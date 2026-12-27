@@ -4,6 +4,7 @@
 // `stand_in_server` test selected. That needs no other program on the machine, and unlike Apple's
 // own binaries its environment can be read back.
 
+use crate::commands::pty::PtyManager;
 use crate::events::UiEvents;
 use crate::process::{ProcessManager, RuntimeStatus};
 use crate::runtime_state::RuntimeStore;
@@ -240,9 +241,17 @@ pub(crate) fn call_from_page(
         .enable_macos_default_menu(false)
         .manage(Arc::clone(state))
         .manage(lab.pm.clone())
+        .manage(Arc::clone(lab.pm.runtime_store()))
+        .manage(PtyManager::new(UiEvents::none()))
         .invoke_handler(tauri::generate_handler![
-            crate::commands::script::create_script,
-            crate::commands::script::update_script
+            crate::commands::create_script,
+            crate::commands::update_script,
+            crate::commands::delete_script,
+            crate::commands::delete_project,
+            crate::commands::kill_process,
+            crate::commands::stop_script_graceful,
+            crate::commands::dismiss_process,
+            crate::commands::stop_group
         ])
         .build(mock_context(noop_assets()))
         .unwrap();

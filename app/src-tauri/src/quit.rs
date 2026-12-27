@@ -73,28 +73,35 @@ extern "C-unwind" fn should_terminate(
     else {
         return NSApplicationTerminateReply::TerminateNow;
     };
-    let running = pm.running_count();
-    if running == 0 {
-        return NSApplicationTerminateReply::TerminateNow;
-    }
-    if !confirm(ns_app, running) {
-        return NSApplicationTerminateReply::TerminateCancel;
-    }
-    // The window stays alive until the reply and shows the scripts stopping.
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        stop_all_scripts(
-            &app.state::<Arc<AppState>>(),
-            &app.state::<ProcessManager>(),
-        )
-        .await;
-        let _ = app.run_on_main_thread(|| {
-            if let Some(ns_app) = self::ns_app() {
-                ns_app.replyToApplicationShouldTerminate(true);
-            }
+    let reply = decide(pm.running_count(), |running| confirm(ns_app, running));
+    if reply == NSApplicationTerminateReply::TerminateLater {
+        // The window stays alive until the scripts have ended, and shows it.
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move {
+            stop_all_scripts(
+                &app.state::<Arc<AppState>>(),
+                &app.state::<ProcessManager>(),
+            )
+            .await;
+            let _ = app.run_on_main_thread(|| {
+                if let Some(ns_app) = self::ns_app() {
+                    ns_app.replyToApplicationShouldTerminate(true);
+                }
+            });
         });
-    });
-    NSApplicationTerminateReply::TerminateLater
+    }
+    reply
+}
+
+/// `TerminateLater`: once the scripts are stopped.
+fn decide(running: usize, confirm: impl FnOnce(usize) -> bool) -> NSApplicationTerminateReply {
+    if running == 0 {
+        NSApplicationTerminateReply::TerminateNow
+    } else if confirm(running) {
+        NSApplicationTerminateReply::TerminateLater
+    } else {
+        NSApplicationTerminateReply::TerminateCancel
+    }
 }
 
 fn confirm(ns_app: &NSApplication, running: usize) -> bool {
@@ -117,4 +124,26 @@ fn confirm(ns_app: &NSApplication, running: usize) -> bool {
 /// `None` off the main thread.
 fn ns_app() -> Option<Retained<NSApplication>> {
     MainThreadMarker::new().map(NSApplication::sharedApplication)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quitting_asks_while_scripts_run_and_goes_by_the_answer() {
+        let unasked = |_| panic!("nothing runs, so there is nothing to ask");
+        assert_eq!(
+            decide(0, unasked),
+            NSApplicationTerminateReply::TerminateNow
+        );
+        assert_eq!(
+            decide(2, |running| running == 2),
+            NSApplicationTerminateReply::TerminateLater
+        );
+        assert_eq!(
+            decide(2, |_| false),
+            NSApplicationTerminateReply::TerminateCancel
+        );
+    }
 }

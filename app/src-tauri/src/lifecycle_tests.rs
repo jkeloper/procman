@@ -7,8 +7,8 @@ use crate::free_orphaned_ports;
 use crate::process::{ProcessSnapshot, RuntimeStatus};
 use crate::quit::stop_all_scripts;
 use crate::state::AppState;
-use crate::test_support::{port, save_in_editor, server_command, wait_until, Lab};
-use crate::types::{AutoRestartPolicy, LogStream, Script};
+use crate::test_support::{call_from_page, port, save_in_editor, server_command, wait_until, Lab};
+use crate::types::{AutoRestartPolicy, Group, GroupMember, LogStream, Script};
 use serde_json::json;
 use std::cell::Cell;
 use std::future::Future;
@@ -608,8 +608,16 @@ async fn wait_for_restart(lab: &Lab) {
     assert!(wait_until(|| starts(lab) == 1 && !lab.pm.is_live("api")).await);
 }
 
+/// A restart that was due has happened when this returns, however slow the machine is: another
+/// script that crashes only now has restarted by then.
 async fn past_the_backoff() {
-    tokio::time::sleep(Duration::from_millis(u64::from(BACKOFF_MS) + 400)).await;
+    let other = Lab::new();
+    other
+        .pm
+        .spawn(&crashes(&other, 1), other.cwd())
+        .await
+        .unwrap();
+    assert!(wait_until(|| starts(&other) == 2).await);
 }
 
 #[tokio::test]
@@ -621,26 +629,39 @@ async fn a_crashed_script_restarts() {
     assert!(lab.pm.is_live("api"));
 }
 
-#[tokio::test]
-async fn stopping_a_script_that_waits_for_its_restart_keeps_it_stopped() {
+/// How often a script starts that crashes and, while it waits for its restart, is stopped by
+/// `command`.
+async fn starts_despite(command: &str, args: serde_json::Value) -> usize {
     let lab = Lab::new();
     wait_for_restart(&lab).await;
+    let mut config = lab.config(vec![crashes(&lab, 99)]);
+    config.groups = vec![Group {
+        id: "all".into(),
+        name: "all".into(),
+        members: vec![GroupMember {
+            project_id: "lab".into(),
+            script_id: "api".into(),
+        }],
+    }];
 
-    lab.pm.kill("api").await.unwrap();
+    call_from_page(&lab, &Arc::new(lab.state(config)), command, args);
 
     past_the_backoff().await;
-    assert_eq!(starts(&lab), 1);
+    starts(&lab)
 }
 
 #[tokio::test]
-async fn dismissing_a_script_that_waits_for_its_restart_keeps_it_stopped() {
-    let lab = Lab::new();
-    wait_for_restart(&lab).await;
-
-    lab.pm.dismiss("api");
-
-    past_the_backoff().await;
-    assert_eq!(starts(&lab), 1);
+async fn a_script_that_waits_for_its_restart_can_be_stopped_in_every_way() {
+    let api = json!({ "scriptId": "api" });
+    let started = tokio::join!(
+        starts_despite("kill_process", api.clone()),
+        starts_despite("stop_script_graceful", api.clone()),
+        starts_despite("dismiss_process", api),
+        starts_despite("stop_group", json!({ "id": "all" })),
+        starts_despite("delete_script", json!({ "projectId": "lab", "id": "api" })),
+        starts_despite("delete_project", json!({ "id": "lab" })),
+    );
+    assert_eq!(started, (1, 1, 1, 1, 1, 1));
 }
 
 #[tokio::test]
