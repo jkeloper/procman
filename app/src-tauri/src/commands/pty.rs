@@ -179,6 +179,10 @@ impl PtyManager {
         let (script, cwd) = crate::commands::process::find_script(state, &project_id, &script_id)
             .await
             .ok_or_else(|| format!("script not found: {project_id}/{script_id}"))?;
+        // portable-pty would run the command in the home folder instead.
+        if !std::path::Path::new(&cwd).is_dir() {
+            return Err(format!("project folder not found: {cwd}"));
+        }
         let command_line = command_line_for_script(&script, Some(&cwd));
         let pty_system = native_pty_system();
         let pair = pty_system
