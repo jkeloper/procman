@@ -116,6 +116,21 @@ it('the last session starts once, with an empty list, and each refusal is shown 
   expect(screen.getByText(`shop/redis: ${reason}`)).toBeInTheDocument();
 });
 
+it('the last session starts even if its list cannot be emptied', async () => {
+  let fails = () => {};
+  listIsEmpty = new Promise((_, reject) => (fails = () => reject('disk is full')));
+  render(
+    <ToastProvider>
+      <RestorePrompt projects={projects} />
+    </ToastProvider>,
+  );
+  fireEvent.click(await screen.findByText('Start all (2)'));
+
+  await act(async () => fails());
+
+  expect(sent()).toContainEqual(['spawn_process', 'web']);
+});
+
 it.each([
   ['"Not now"', () => fireEvent.click(screen.getByText('Not now'))],
   ['Escape', () => fireEvent.keyDown(screen.getByRole('dialog'), { key: 'Escape' })],

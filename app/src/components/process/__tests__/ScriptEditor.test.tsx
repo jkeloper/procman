@@ -48,16 +48,16 @@ function mkScript(overrides: Partial<Script>): Script {
   };
 }
 
-async function renderEditor(existing: Script | null) {
+async function renderEditor(existing: Script | null, onOpenChange = () => {}, onSaved = () => {}) {
   await act(async () => {
     render(
       <ConfirmProvider>
         <ScriptEditor
           open
-          onOpenChange={() => {}}
+          onOpenChange={onOpenChange}
           projectId="p1"
           existing={existing}
-          onSaved={() => {}}
+          onSaved={onSaved}
         />
       </ConfirmProvider>,
     );
@@ -153,6 +153,42 @@ describe('ScriptEditor saving', () => {
       schedule: { enabled: false, cron: '0 2 * * *' },
       autoRestartPolicy: null,
     });
+  });
+
+  it('sends every other field that was changed', async () => {
+    const port = { name: 'web', number: 3000, bind: '127.0.0.1', optional: false, note: null };
+    vi.mocked(api.listScripts).mockResolvedValueOnce([mkScript({ id: 'db', name: 'db' })]);
+    await renderEditor(mkScript({ ports: [port], auto_restart: true }));
+
+    fireEvent.change(screen.getByDisplayValue('pnpm dev'), { target: { value: 'pnpm start' } });
+    fireEvent.change(screen.getAllByDisplayValue('3000')[1], { target: { value: '4000' } });
+    fireEvent.click(screen.getByLabelText('auto-restart'));
+    fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'db' }));
+    await save();
+
+    expect(api.updateScript).toHaveBeenCalledWith('p1', 's1', {
+      command: 'pnpm start',
+      ports: [{ ...port, number: 4000 }],
+      autoRestart: false,
+      dependsOn: ['db'],
+    });
+  });
+
+  it('closes when it has saved, and says why when it could not', async () => {
+    const [onOpenChange, onSaved] = [vi.fn(), vi.fn()];
+    vi.mocked(api.updateScript).mockRejectedValueOnce('disk is full');
+    await renderEditor(mkScript({}), onOpenChange, onSaved);
+    fireEvent.change(screen.getByDisplayValue('dev'), { target: { value: 'web' } });
+
+    await save();
+    expect(screen.getByText('disk is full')).toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+
+    await save();
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onSaved).toHaveBeenCalled();
   });
 
   // config.yaml may have been edited elsewhere while the list on screen stayed the same.

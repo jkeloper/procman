@@ -37,6 +37,13 @@ beforeEach(() => {
   updateSettings.mockImplementation(async (patch) => patch);
 });
 
+it('the first-run screen does not flash up at every launch', async () => {
+  getSettings.mockReturnValue(new Promise(() => {})); // still being read
+  await act(async () => void render(<App />));
+
+  expect(firstRunScreen()).toBeNull();
+});
+
 // The projects are listed again then, and the screen would hide them.
 it('the first-run screen goes away once a config file that was missing has been read', async () => {
   onboarded(false);

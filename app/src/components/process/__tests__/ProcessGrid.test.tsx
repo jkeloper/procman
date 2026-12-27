@@ -1,4 +1,4 @@
-import { expect, it, vi } from 'vitest';
+import { beforeEach, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 const { killProcess, listScripts } = vi.hoisted(() => ({
@@ -39,6 +39,44 @@ function mkScript(id: string, over: Partial<Script> = {}): Script {
   };
 }
 
+async function renderGrid(statuses: Record<string, RuntimeStatus>) {
+  await act(async () => {
+    render(
+      <ConfirmProvider>
+        <RuntimeStatusContext.Provider value={{ ...EMPTY_PROCESS_STATUS, statuses }}>
+          <ProcessGrid projectId="p1" projectPath="/p1" onScriptsChanged={vi.fn()} />
+        </RuntimeStatusContext.Provider>
+      </ConfirmProvider>,
+    );
+  });
+}
+
+async function click(button: string, answer: string) {
+  fireEvent.click(screen.getByRole('button', { name: button }));
+  await act(async () => {
+    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: answer }));
+  });
+}
+
+const stopped = () => killProcess.mock.calls.map(([id]) => id).sort();
+
+beforeEach(() => {
+  vi.clearAllMocks();
+});
+
+it.each([
+  ['Stop', 'Stop', ['web']],
+  ['Stop', 'Cancel', []],
+  ['Stop all', 'Cancel', []],
+])('"%s" and then "%s" stops %j', async (button, answer, expected) => {
+  listScripts.mockResolvedValue([mkScript('web'), mkScript('idle')]);
+  await renderGrid({ web: 'running', idle: 'stopped' });
+
+  await click(button, answer);
+
+  expect(stopped()).toEqual(expected);
+});
+
 // Between two automatic restarts a script counts as crashed.
 it('"Stop all" also stops the scripts that would start again by themselves', async () => {
   const policy = { enabled: true, max_retries: 5, backoff_ms: 1000, jitter_ms: 500 };
@@ -50,24 +88,11 @@ it('"Stop all" also stops the scripts that would start again by themselves', asy
     mkScript('gone', { auto_restart: true, auto_restart_policy: { ...policy, enabled: false } }),
     mkScript('idle', { auto_restart: true }),
   ]);
-  const statuses: Record<string, RuntimeStatus> = {
+  await renderGrid({
     web: 'running', 'switched-on': 'crashed', 'by-policy': 'crashed', gone: 'crashed', idle: 'stopped',
-  };
-  await act(async () => {
-    render(
-      <ConfirmProvider>
-        <RuntimeStatusContext.Provider value={{ ...EMPTY_PROCESS_STATUS, statuses }}>
-          <ProcessGrid projectId="p1" projectPath="/p1" onScriptsChanged={vi.fn()} />
-        </RuntimeStatusContext.Provider>
-      </ConfirmProvider>,
-    );
   });
 
-  fireEvent.click(screen.getByRole('button', { name: 'Stop all' }));
-  await act(async () => {
-    fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: 'Stop all' }));
-  });
+  await click('Stop all', 'Stop all');
 
-  const stopped = killProcess.mock.calls.map(([id]) => id);
-  expect(stopped.sort()).toEqual(['by-policy', 'switched-on', 'web']);
+  expect(stopped()).toEqual(['by-policy', 'switched-on', 'web']);
 });
