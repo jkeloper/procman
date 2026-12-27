@@ -242,8 +242,10 @@ pub(crate) fn port(number: u16) -> PortSpec {
     }
 }
 
+/// Gives up before the scripts of these tests end by themselves, which takes 30 s. Otherwise a
+/// script that nobody has stopped looks like one that was.
 pub(crate) async fn wait_until(mut done: impl FnMut() -> bool) -> bool {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let deadline = Instant::now() + Duration::from_secs(20);
     while !done() {
         if Instant::now() > deadline {
             return false;
