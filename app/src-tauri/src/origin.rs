@@ -9,7 +9,9 @@
 // programs that overwrite it to change their title (nginx, PostgreSQL, Redis). They have no proof
 // and are left alone; if they hold a script's port, that shows up as a port conflict.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, OsString};
+use std::os::unix::ffi::OsStringExt;
+use std::path::PathBuf;
 use std::sync::OnceLock;
 
 const STARTED_BY: &str = "PROCMAN_STARTED_BY";
@@ -63,27 +65,30 @@ impl Origin {
         (STARTED_BY, format!("{pid}:{started_us}:{script_id}"))
     }
 
-    /// What started a process, if that can be proven. Task runners like Turborepo pass on only
-    /// the variables they know, so the variable of a parent counts for what runs below it.
+    /// What started a process, if that can be proven.
+    ///
+    /// Task runners like Turborepo pass on only the variables they know, so the variable of a
+    /// parent counts for what runs below it. It does not if the parent is a daemon: Gradle's gives
+    /// what it runs the environment of whoever asked for it, so a server without the variable was
+    /// started by hand.
     pub(crate) fn of(pid: u32) -> Option<Self> {
-        if is_shell_job(pid)? {
+        let parent = |pid: &u32| Some(bsd_info(*pid)?.pbi_ppid);
+        let up_to_procman: Vec<u32> = std::iter::successors(Some(pid), parent)
+            .take_while(|pid| *pid > 1 && *pid != std::process::id())
+            .collect();
+        if up_to_procman.iter().any(|pid| is_shell_job(*pid)) {
             return None;
         }
-        std::iter::successors(Some(pid), |pid| Some(bsd_info(*pid)?.pbi_ppid))
-            .take_while(|pid| *pid > 1)
-            .find_map(Self::from_env)
-    }
-
-    fn from_env(pid: u32) -> Option<Self> {
-        let prefix = format!("{STARTED_BY}=");
-        // Look at every string instead of skipping `argc` arguments: programs that shorten their
-        // title (node, npm) blank out part of the arguments. The environment comes last.
-        let args = read_args_and_env(pid)?;
-        let value = args
-            .split(|byte| *byte == 0)
-            .filter_map(|entry| entry.strip_prefix(prefix.as_bytes()))
-            .next_back()?;
-        Self::parse(std::str::from_utf8(value).ok()?)
+        let mut lacks_the_variable = false;
+        for pid in up_to_procman {
+            let args = read_args_and_env(pid).unwrap_or_default();
+            if let Some(origin) = variable(&args, STARTED_BY).and_then(Self::parse) {
+                return (!lacks_the_variable || !is_daemon(pid)).then_some(origin);
+            }
+            // Without a PATH, the environment is hidden.
+            lacks_the_variable |= variable(&args, "PATH").is_some();
+        }
+        None
     }
 
     fn parse(value: &str) -> Option<Self> {
@@ -110,26 +115,49 @@ impl Origin {
 /// of its own. Editors and tmux hand the environment they were started with on to such shells, so
 /// there it does not tell who started something. procman's own terminal does not count; it has one
 /// while it is being developed.
-fn is_shell_job(pid: u32) -> Option<bool> {
-    let info = bsd_info(pid)?;
-    let own_terminal = bsd_info(std::process::id())?.e_tdev;
-    let session = unsafe { libc::getsid(pid as c_int) } as u32;
-    Some(![NO_TERMINAL, own_terminal].contains(&info.e_tdev) && info.pbi_pgid != session)
+fn is_shell_job(pid: u32) -> bool {
+    let (Some(info), Some(procman)) = (bsd_info(pid), bsd_info(std::process::id())) else {
+        return false;
+    };
+    ![NO_TERMINAL, procman.e_tdev].contains(&info.e_tdev) && info.pbi_pgid != session_of(pid)
+}
+
+/// Whether a process has left whoever started it for good.
+fn is_daemon(pid: u32) -> bool {
+    bsd_info(pid).is_some_and(|info| info.pbi_ppid == 1) && session_of(pid) == pid
+}
+
+fn session_of(pid: u32) -> u32 {
+    unsafe { libc::getsid(pid as c_int) as u32 }
+}
+
+/// The folder a process works in, without links. Unlike `lsof`, this does not depend on LANG.
+pub(crate) fn folder_of(pid: u32) -> Option<PathBuf> {
+    let info: libc::proc_vnodepathinfo = pid_info(pid, libc::PROC_PIDVNODEPATHINFO)?;
+    let path = info.pvi_cdir.vip_path.as_flattened().iter();
+    let path: Vec<u8> = path.map(|c| *c as u8).take_while(|c| *c != 0).collect();
+    (!path.is_empty()).then(|| OsString::from_vec(path).into())
 }
 
 fn bsd_info(pid: u32) -> Option<libc::proc_bsdinfo> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    pid_info(pid, libc::PROC_PIDTBSDINFO)
+}
+
+/// `T` is the plain C struct that belongs to `flavor`.
+fn pid_info<T>(pid: u32, flavor: c_int) -> Option<T> {
+    let mut info: T = unsafe { std::mem::zeroed() };
     let size = std::mem::size_of_val(&info) as c_int;
-    let read = unsafe {
-        libc::proc_pidinfo(
-            pid as c_int,
-            libc::PROC_PIDTBSDINFO,
-            0,
-            (&raw mut info).cast(),
-            size,
-        )
-    };
+    let read = unsafe { libc::proc_pidinfo(pid as c_int, flavor, 0, (&raw mut info).cast(), size) };
     (read == size).then_some(info)
+}
+
+/// The value of a variable in what `read_args_and_env` returns.
+fn variable<'a>(args_and_env: &'a [u8], name: &str) -> Option<&'a str> {
+    // Look at every string instead of skipping `argc` arguments: programs that shorten their
+    // title (node, npm) blank out part of the arguments. The environment comes last.
+    let value = |entry: &'a [u8]| entry.strip_prefix(name.as_bytes())?.strip_prefix(b"=");
+    let entries = args_and_env.split(|byte| *byte == 0);
+    std::str::from_utf8(entries.filter_map(value).next_back()?).ok()
 }
 
 /// `argc`, the executable's path, the arguments and the environment, separated by NUL bytes.

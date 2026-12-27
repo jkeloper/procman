@@ -8,7 +8,7 @@
 //   - `kill` goes through `libc::kill(pid, sig)` — we hand-roll it to avoid
 //     pulling the nix crate just for two signal constants.
 
-use crate::origin::{Origin, ProcessIdentity};
+use crate::origin::{folder_of, Origin, ProcessIdentity};
 use crate::process::ProcessManager;
 use crate::state::AppState;
 use crate::types::{PortInfo, PortSpec};
@@ -92,33 +92,30 @@ impl PortOwnershipCache {
             }
         }
 
-        let detached: Vec<(u32, &PortOwnerRoot)> = unique_pids(ports.iter().map(|port| port.pid))
-            .into_iter()
-            .filter(|pid| !pid_owner.contains_key(pid))
-            .filter_map(|pid| {
-                let ours = |o: &Origin| o.is_this_procman() || o.is_left_behind();
-                let script_id = Origin::of(pid).filter(ours)?.script_id;
-                let root = roots.iter().find(|r| r.script_id == script_id)?;
-                // A Gradle daemon also runs the other scripts of its project, in turn.
-                let runs_another_script = collect_owned_pids(pid, &pid_pgid, &children)
-                    .into_iter()
-                    .filter_map(Origin::of)
-                    .any(|below| below.script_id != script_id);
-                (!runs_another_script).then_some((pid, root))
-            })
-            .collect();
-        let cwds = lsof_cwds(&unique_pids(
-            detached
-                .iter()
-                .flat_map(|(pid, root)| [*pid, root.root_pid]),
-        ));
-        for (pid, root) in detached {
+        let listening: HashSet<u32> = ports.iter().map(|port| port.pid).collect();
+        for pid in listening {
+            if pid_owner.contains_key(&pid) {
+                continue;
+            }
+            let ours = |o: &Origin| o.is_this_procman() || o.is_left_behind();
+            let origin = Origin::of(pid).filter(ours);
+            let starter =
+                |r: &&PortOwnerRoot| origin.as_ref().is_some_and(|o| o.script_id == r.script_id);
+            let Some(root) = roots.iter().find(starter) else {
+                continue;
+            };
             // A daemon that moved elsewhere is more likely a shared tool the script woke up than
             // its own server, so it stays.
-            if cwds
-                .get(&pid)
-                .is_some_and(|cwd| cwds.get(&root.root_pid) == Some(cwd))
-            {
+            let folder = folder_of(pid);
+            if folder.is_none() || folder != folder_of(root.root_pid) {
+                continue;
+            }
+            // A Gradle daemon also runs the other scripts of its project and what the user starts
+            // by hand, in turn.
+            let runs_for_somebody_else = collect_owned_pids(pid, &pid_pgid, &children)
+                .into_iter()
+                .any(|below| Origin::of(below) != origin && ProcessIdentity::of(below).is_some());
+            if !runs_for_somebody_else {
                 pid_owner.insert(pid, (root.project_id.clone(), root.script_id.clone()));
             }
         }
@@ -489,64 +486,13 @@ fn collect_owned_pids(
     owned
 }
 
-fn unique_pids<I>(pids: I) -> Vec<u32>
-where
-    I: IntoIterator<Item = u32>,
-{
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for pid in pids {
-        if seen.insert(pid) {
-            out.push(pid);
-        }
-    }
-    out
-}
-
 /// Whether a process works in `folder` or below it.
 pub(crate) fn works_in(pid: u32, folder: &str) -> bool {
-    // `lsof` reports resolved folders.
+    // macOS reports resolved folders.
     let Ok(folder) = Path::new(folder).canonicalize() else {
         return false;
     };
-    lsof_cwds(&[pid])
-        .get(&pid)
-        .is_some_and(|cwd| Path::new(cwd).starts_with(folder))
-}
-
-/// Batch-resolve cwd for many pids in a single lsof call.
-fn lsof_cwds(pids: &[u32]) -> HashMap<u32, String> {
-    let mut out_map = HashMap::new();
-    if pids.is_empty() {
-        return out_map;
-    }
-    // lsof -p accepts comma-separated pids.
-    let pid_list = pids
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let out = match Command::new("lsof")
-        .args(["-a", "-p", &pid_list, "-d", "cwd", "-F", "pn"])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return out_map,
-    };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut cur_pid: Option<u32> = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix('p') {
-            cur_pid = rest.parse().ok();
-        } else if let Some(rest) = line.strip_prefix('n') {
-            if let Some(pid) = cur_pid {
-                if !rest.is_empty() {
-                    out_map.insert(pid, rest.to_string());
-                }
-            }
-        }
-    }
-    out_map
+    folder_of(pid).is_some_and(|cwd| cwd.starts_with(folder))
 }
 
 /// Get all port aliases.
