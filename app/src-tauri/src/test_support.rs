@@ -36,8 +36,13 @@ pub(crate) struct Server {
 }
 
 impl Server {
+    /// Any other error, such as having no free port to ask from, tells nothing about the server.
     pub(crate) fn is_up(&self) -> bool {
-        TcpStream::connect(("127.0.0.1", self.port)).is_ok()
+        let answer = TcpStream::connect(("127.0.0.1", self.port));
+        if let Err(error) = &answer {
+            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+        }
+        answer.is_ok()
     }
 
     pub(crate) async fn stays_up(&self) -> bool {
