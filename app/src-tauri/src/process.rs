@@ -348,10 +348,16 @@ impl ProcessManager {
             // Ensure previous instance is fully exited before respawning (UNI-2).
             self.kill(id).await?;
         }
+        self.stops_are_over(id).await;
+        self.check_start(id, restart_of)
+    }
+
+    /// Wait for the stops of `id` that are under way. Until then its daemon can
+    /// still have the port that the next run needs.
+    pub(crate) async fn stops_are_over(&self, id: &str) {
         while self.stops_in_flight.contains_key(id) {
             tokio::time::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS)).await;
         }
-        self.check_start(id, restart_of)
     }
 
     /// Why a run must not start now, if so. `restart_of`: see `spawn_inner`.

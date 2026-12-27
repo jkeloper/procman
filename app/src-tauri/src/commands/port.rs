@@ -196,7 +196,8 @@ pub(crate) async fn build_port_ownership_cache_cached(
     fresh
 }
 
-pub(crate) async fn blocking_conflicts_for_script(
+/// Who else has the ports that a script declares, once its own daemons have given them back.
+pub(crate) async fn conflicts_for_script(
     script_id: &str,
     specs: &[PortSpec],
     state: &AppState,
@@ -205,14 +206,23 @@ pub(crate) async fn blocking_conflicts_for_script(
     if specs.is_empty() {
         return Ok(Vec::new());
     }
-    let listening = list_ports().await?;
+    pm.stops_are_over(script_id).await;
+    let listening = scan_ports()?;
     let ownership = build_port_ownership_cache(state, pm, &listening).await;
-    Ok(
-        build_conflicts_with_ownership(script_id, specs, &listening, &ownership)
-            .into_iter()
-            .filter(|conflict| conflict.severity == ConflictSeverity::Blocking)
-            .collect(),
-    )
+    Ok(build_conflicts_with_ownership(
+        script_id, specs, &listening, &ownership,
+    ))
+}
+
+pub(crate) async fn blocking_conflicts_for_script(
+    script_id: &str,
+    specs: &[PortSpec],
+    state: &AppState,
+    pm: &ProcessManager,
+) -> Result<Vec<PortConflict>, String> {
+    let mut conflicts = conflicts_for_script(script_id, specs, state, pm).await?;
+    conflicts.retain(|conflict| conflict.severity == ConflictSeverity::Blocking);
+    Ok(conflicts)
 }
 
 pub(crate) fn describe_port_conflict(conflict: &PortConflict) -> String {
@@ -266,8 +276,8 @@ pub async fn list_ports() -> Result<Vec<PortInfo>, String> {
     Ok(ports)
 }
 
-/// What listens right now. To decide what to end, the cached list is not good enough: it misses a
-/// server that has only just started.
+/// What listens right now. To decide what to end or whether a port is free, the cached list is not
+/// good enough: it misses a server that has only just started, and shows one that has just ended.
 pub(crate) fn scan_ports() -> Result<Vec<PortInfo>, String> {
     // -F field output: p<pid>, c<command>, n<host:port>, T<state>
     let output = Command::new("lsof")
@@ -773,17 +783,7 @@ pub async fn check_port_conflicts(
     let (_proj_id, script) = lookup_script(&state, &script_id)
         .await
         .ok_or_else(|| format!("script not found: {script_id}"))?;
-    if script.ports.is_empty() {
-        return Ok(Vec::new());
-    }
-    let listening = list_ports().await?;
-    let ownership = build_port_ownership_cache(&state, &pm, &listening).await;
-    Ok(build_conflicts_with_ownership(
-        &script_id,
-        &script.ports,
-        &listening,
-        &ownership,
-    ))
+    conflicts_for_script(&script_id, &script.ports, &state, &pm).await
 }
 
 /// Return every listening port associated with this script, via the union

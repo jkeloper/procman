@@ -591,24 +591,15 @@ async fn port_conflicts(
     let script = lookup_script_from_state(&state, &script_id)
         .await
         .ok_or(StatusCode::NOT_FOUND)?;
-    if script.ports.is_empty() {
-        return Ok(Json(Vec::new()));
-    }
-    let listening = crate::commands::port::list_ports()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let ownership = crate::commands::port::build_port_ownership_cache(
-        state.app_state.as_ref(),
-        &state.pm,
-        &listening,
-    )
-    .await;
-    Ok(Json(crate::commands::port::build_conflicts_with_ownership(
+    crate::commands::port::conflicts_for_script(
         &script_id,
         &script.ports,
-        &listening,
-        &ownership,
-    )))
+        state.app_state.as_ref(),
+        &state.pm,
+    )
+    .await
+    .map(Json)
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
 async fn ports_for_script(
