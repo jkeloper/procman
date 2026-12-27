@@ -367,6 +367,8 @@ fn serve(report: &Path) {
                 .block_on(async move {
                     let kind = tokio::signal::unix::SignalKind::terminate();
                     tokio::signal::unix::signal(kind).unwrap().recv().await;
+                    // A second signal ends it at once.
+                    unsafe { libc::signal(libc::SIGTERM, libc::SIG_DFL) };
                     tokio::time::sleep(Duration::from_millis(1800)).await;
                     std::fs::write(cleaned_up, "").unwrap();
                     std::process::exit(0);

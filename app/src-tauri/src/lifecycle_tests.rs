@@ -465,6 +465,32 @@ async fn stopping_a_script_ends_its_daemon_even_if_that_ignores_the_signal() {
     assert!(daemon.goes_down().await, "nobody would end it later");
 }
 
+/// Many programs take a second signal as "right now": `docker compose up`, servers that use
+/// `process.once`. Here, the script and its daemon do.
+#[tokio::test(flavor = "multi_thread")]
+async fn quitting_does_not_cut_short_a_stop_that_is_under_way() {
+    let lab = Lab::new();
+    let extra = "STAND_IN_BEHIND=daemon STAND_IN_CLEANS_UP=1";
+    let daemon = server_command(&lab.report("db"), extra);
+    let program = runs_until_stopped("db", "sleep 0.5 && touch program-cleaned-up");
+    let script = lab.script("db", &format!("{daemon}; {program}"));
+    lab.pm.spawn(&script, lab.cwd()).await.unwrap();
+    lab.server("db").await;
+    assert!(wait_until(|| lab.has("db.ready")).await);
+    let mut config = lab.config(vec![script]);
+    config.settings.shutdown_timeout_ms = 5000;
+    let state = lab.state(config);
+
+    let pm = lab.pm.clone();
+    let stop = tokio::spawn(async move { pm.kill_with_timeout("db", 5000).await });
+    assert!(wait_until(|| lab.has("db.stopping")).await);
+    stop_all_scripts(&state, &lab.pm).await;
+
+    stop.await.unwrap().unwrap();
+    let finished = ["program-cleaned-up", "cleaned-up"].map(|file| lab.has(file));
+    assert_eq!(finished, [true, true], "told twice");
+}
+
 /// Refusing the start must not cut the stop short.
 #[tokio::test]
 async fn a_start_while_quitting_does_not_take_time_away_from_the_script() {
