@@ -1,6 +1,6 @@
 // What starting, stopping and restarting scripts does to real processes.
 
-use crate::commands::port::kill_port;
+use crate::commands::port::{kill_port, list_ports};
 use crate::commands::pty::PtyManager;
 use crate::events::UiEvents;
 use crate::free_orphaned_ports;
@@ -42,6 +42,23 @@ async fn stopping_a_script_ends_the_daemon_it_detached() {
     let detach = server_command(&lab.report("daemon"), "STAND_IN_BEHIND=daemon");
     let build = lab.script("build", &format!("{detach}; sleep 30"));
     lab.pm.spawn(&build, lab.cwd()).await.unwrap();
+    let daemon = lab.server("daemon").await;
+
+    lab.pm.kill("build").await.unwrap();
+
+    assert!(daemon.goes_down().await, "the daemon came from this script");
+}
+
+/// The views share one port scan for a moment, but that does not show it yet.
+#[tokio::test]
+async fn stopping_a_script_ends_a_daemon_that_has_only_just_started() {
+    let lab = Lab::new();
+    let detach = server_command(&lab.report("daemon"), "STAND_IN_BEHIND=daemon");
+    let command = format!("until [ -e go ]; do sleep 0.01; done; {detach}; sleep 30");
+    let build = lab.script("build", &command);
+    lab.pm.spawn(&build, lab.cwd()).await.unwrap();
+    list_ports().await.unwrap();
+    std::fs::write(lab.dir.path().join("go"), "").unwrap();
     let daemon = lab.server("daemon").await;
 
     lab.pm.kill("build").await.unwrap();

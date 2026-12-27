@@ -252,27 +252,23 @@ pub async fn list_ports() -> Result<Vec<PortInfo>, String> {
             }
         }
     }
+    let ports = scan_ports()?;
+    if let Ok(mut g) = cache_cell().lock() {
+        *g = Some((Instant::now(), ports.clone()));
+    }
+    Ok(ports)
+}
+
+/// What listens right now. To decide what to end, the cached list is not good enough: it misses a
+/// server that has only just started.
+pub(crate) fn scan_ports() -> Result<Vec<PortInfo>, String> {
     // -F field output: p<pid>, c<command>, n<host:port>, T<state>
     let output = Command::new("lsof")
         .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcnT"])
         .output()
         .map_err(|e| format!("lsof spawn: {e}"))?;
-
-    if !output.status.success() {
-        // lsof returns 1 when no results — treat empty stdout as empty list
-        if output.stdout.is_empty() {
-            if let Ok(mut g) = cache_cell().lock() {
-                *g = Some((Instant::now(), Vec::new()));
-            }
-            return Ok(vec![]);
-        }
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let parsed = parse_lsof(&text);
-    if let Ok(mut g) = cache_cell().lock() {
-        *g = Some((Instant::now(), parsed.clone()));
-    }
-    Ok(parsed)
+    // lsof exits with 1 when nothing listens; the list is empty then.
+    Ok(parse_lsof(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Dedupe: same (pid, port) pair can appear multiple times (IPv4 + IPv6).
@@ -346,7 +342,7 @@ fn parse_lsof(text: &str) -> Vec<PortInfo> {
 
 #[tauri::command]
 pub async fn kill_port(port: u16) -> Result<(), String> {
-    let ports = list_ports().await?;
+    let ports = scan_ports()?;
     let holders: Vec<&PortInfo> = ports.iter().filter(|p| p.port == port).collect();
     if holders.is_empty() {
         return Err(format!("no process listening on :{port}"));
@@ -420,7 +416,7 @@ pub(crate) async fn ports_of_script(
     root_pid: u32,
     script_id: &str,
 ) -> Result<Vec<PortInfo>, String> {
-    let mut ports = list_ports().await?;
+    let mut ports = scan_ports()?;
     let root = PortOwnerRoot {
         root_pid,
         project_id: String::new(),

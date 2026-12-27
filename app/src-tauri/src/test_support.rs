@@ -162,7 +162,7 @@ impl Lab {
         self.dir.path().join(format!("{name}.report"))
     }
 
-    /// Wait for a stand-in's report, and until a port scan shows it: scans are cached briefly.
+    /// Wait for a stand-in's report.
     pub(crate) async fn server(&self, name: &str) -> Server {
         let report = self.report(name);
         assert!(
@@ -176,15 +176,7 @@ impl Lab {
             port: port.parse().unwrap(),
         };
         self.servers.lock().unwrap().push(server.pid);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            let ports = crate::commands::port::list_ports().await.unwrap();
-            if ports.iter().any(|p| p.pid == server.pid) {
-                return server;
-            }
-            assert!(Instant::now() < deadline, "{name} is missing from the scan");
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        server
     }
 }
 

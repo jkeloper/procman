@@ -360,7 +360,7 @@ async fn free_orphaned_ports(last_running: &[String], cfg: &types::AppConfig) {
     let scripts = cfg.projects.iter().flat_map(|p| &p.scripts);
     for script in scripts.filter(|s| last_running.contains(&s.id)) {
         for spec in &script.ports {
-            let ports = commands::port::list_ports().await.unwrap_or_default();
+            let ports = commands::port::scan_ports().unwrap_or_default();
             let (left_behind, others): (Vec<_>, Vec<_>) = ports
                 .iter()
                 .filter(|p| p.port == spec.number)
