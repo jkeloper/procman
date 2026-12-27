@@ -11,6 +11,7 @@
 
 use crate::config_store::ConfigStore;
 use crate::state::AppState;
+use notify::event::ModifyKind;
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use std::path::Path;
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
@@ -25,7 +26,7 @@ const DEBOUNCE: Duration = Duration::from_millis(200);
 pub fn spawn_config_watcher(state: Arc<AppState>, changed: impl Fn() + Send + 'static) {
     let config_path = state.config_path.clone();
     let (tx, rx) = channel::<notify::Result<Event>>();
-    let mut watcher: RecommendedWatcher = match notify::recommended_watcher(tx) {
+    let mut watcher: RecommendedWatcher = match notify::recommended_watcher(tx.clone()) {
         Ok(w) => w,
         Err(e) => {
             log::error!("notify init failed: {e}");
@@ -49,6 +50,9 @@ pub fn spawn_config_watcher(state: Arc<AppState>, changed: impl Fn() + Send + 's
         log::error!("watcher.watch failed: {e}");
         return;
     }
+    // Read it once more: it may have changed since procman started.
+    let missed = Event::new(EventKind::Modify(ModifyKind::Any)).add_path(config_path.clone());
+    let _ = tx.send(Ok(missed));
 
     thread::spawn(move || {
         let _watcher = watcher; // dropping it ends the watch
@@ -112,7 +116,7 @@ mod tests {
     use super::*;
     use crate::test_support::{wait_until, Lab};
     use crate::types::AppConfig;
-    use notify::event::{CreateKind, ModifyKind, RemoveKind};
+    use notify::event::{CreateKind, RemoveKind};
     use std::fs;
     use std::os::unix::fs::MetadataExt;
     use std::sync::atomic::{AtomicUsize, Ordering};
