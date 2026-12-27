@@ -10,6 +10,7 @@ use crate::process::{ProcessManager, RuntimeStatus};
 use crate::runtime_state::RuntimeStore;
 use crate::state::AppState;
 use crate::types::{AppConfig, PortSpec, Project, Script};
+use std::io::ErrorKind::{ConnectionRefused, ConnectionReset};
 use std::net::{TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::os::unix::process::{parent_id, CommandExt};
@@ -36,11 +37,13 @@ pub(crate) struct Server {
 }
 
 impl Server {
-    /// Any other error, such as having no free port to ask from, tells nothing about the server.
     pub(crate) fn is_up(&self) -> bool {
         let answer = TcpStream::connect(("127.0.0.1", self.port));
         if let Err(error) = &answer {
-            assert_eq!(error.kind(), std::io::ErrorKind::ConnectionRefused);
+            // A connection is reset if the server ends just then. Any other error, such as having
+            // no free port to ask from, tells nothing about the server.
+            let is_down = matches!(error.kind(), ConnectionRefused | ConnectionReset);
+            assert!(is_down, "{error}");
         }
         answer.is_ok()
     }
