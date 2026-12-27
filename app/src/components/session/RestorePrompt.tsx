@@ -28,7 +28,7 @@ export function RestorePrompt({ projects }: Props) {
   // Without this guard, every reorder / scan / config-changed reload
   // re-triggers the prompt because the `projects` reference changes.
   const checkedRef = useRef(false);
-  const startedRef = useRef(false);
+  const answeredRef = useRef(false);
   const toast = useToast();
 
   useEffect(() => {
@@ -72,14 +72,15 @@ export function RestorePrompt({ projects }: Props) {
     })();
   }, [projects]);
 
-  async function restoreAll() {
-    // The button takes a second click while the dialog closes.
-    if (startedRef.current) return;
-    startedRef.current = true;
+  async function answer(start: boolean) {
+    // The buttons take another click while the dialog closes.
+    if (answeredRef.current) return;
+    answeredRef.current = true;
     setOpen(false);
     // Clear before spawning so transient status events don't re-add the
     // same set. Each successful spawn will re-mark itself via useProcessStatus.
     await invoke('clear_last_running').catch(() => {});
+    if (!start) return;
     // WS6 §5: fire all spawns concurrently instead of awaiting each in turn.
     // `items` is already dependency-ordered (dependees first), and the
     // backend gates each spawn on its deps' readiness independently — so a
@@ -92,13 +93,8 @@ export function RestorePrompt({ projects }: Props) {
     }
   }
 
-  async function dismiss() {
-    await invoke('clear_last_running').catch(() => {});
-    setOpen(false);
-  }
-
   return (
-    <Dialog open={open} onOpenChange={(v) => !v && dismiss()}>
+    <Dialog open={open} onOpenChange={(v) => !v && answer(false)}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Restore previous session?</DialogTitle>
@@ -116,10 +112,10 @@ export function RestorePrompt({ projects }: Props) {
           </ul>
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={dismiss}>
+          <Button variant="outline" onClick={() => answer(false)}>
             Not now
           </Button>
-          <Button onClick={restoreAll}>Start all ({items.length})</Button>
+          <Button onClick={() => answer(true)}>Start all ({items.length})</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
