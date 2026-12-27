@@ -99,10 +99,11 @@ it('the last session starts once, with an empty list, and each refusal is shown 
   invoke.mockClear();
   const sent = () => invoke.mock.calls.map(([command, args]) => [command, args?.scriptId]);
 
-  // The button is still there while the dialog closes.
+  // The buttons are still there while the dialog closes.
   await act(async () => {
     fireEvent.click(start);
     fireEvent.click(start);
+    fireEvent.click(screen.getByText('Not now'));
   });
   expect(screen.queryByRole('dialog')).toBeNull();
   expect(sent()).toEqual([['clear_last_running', undefined]]);
