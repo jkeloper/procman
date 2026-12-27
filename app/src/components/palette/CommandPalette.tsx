@@ -128,7 +128,15 @@ export function CommandPalette({ projects, statuses, onSelectProject }: Props) {
   async function runGroupAction(groupId: string) {
     close();
     try {
-      await api.runGroup(groupId);
+      const result = (await api.runGroup(groupId)) as Array<{
+        script_id: string;
+        ok: boolean;
+        error?: string | null;
+      }>;
+      for (const row of result) {
+        const script = scriptRows.find((r) => r.scriptId === row.script_id);
+        if (!row.ok) toast.error(`${script?.projectName}/${script?.scriptName}: ${row.error}`);
+      }
     } catch (e: any) {
       toast.error(`Run group failed: ${e?.message ?? e}`, {
         label: 'Retry',

@@ -8,6 +8,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { useToast } from '@/components/Toast';
 import { api, type Project } from '@/api/tauri';
 
 interface Props {
@@ -27,6 +28,7 @@ export function RestorePrompt({ projects }: Props) {
   // Without this guard, every reorder / scan / config-changed reload
   // re-triggers the prompt because the `projects` reference changes.
   const checkedRef = useRef(false);
+  const toast = useToast();
 
   useEffect(() => {
     if (checkedRef.current) return;
@@ -83,7 +85,7 @@ export function RestorePrompt({ projects }: Props) {
     );
     results.forEach((r, i) => {
       if (r.status === 'rejected') {
-        console.error('restore failed for', items[i].label, r.reason);
+        toast.error(`${items[i].label}: ${r.reason?.message ?? r.reason}`);
       }
     });
     setOpen(false);
