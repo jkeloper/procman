@@ -265,11 +265,9 @@ fn starts(lab: &Lab) -> usize {
 }
 
 /// Start a script that always crashes, and wait until it waits for its restart.
-async fn waiting_for_restart() -> Lab {
-    let lab = Lab::new();
-    lab.pm.spawn(&crashes(&lab, 99), lab.cwd()).await.unwrap();
-    assert!(wait_until(|| starts(&lab) == 1 && !lab.pm.is_live("api")).await);
-    lab
+async fn wait_for_restart(lab: &Lab) {
+    lab.pm.spawn(&crashes(lab, 99), lab.cwd()).await.unwrap();
+    assert!(wait_until(|| starts(lab) == 1 && !lab.pm.is_live("api")).await);
 }
 
 async fn past_the_backoff() {
@@ -287,7 +285,8 @@ async fn a_crashed_script_restarts() {
 
 #[tokio::test]
 async fn stopping_a_script_that_waits_for_its_restart_keeps_it_stopped() {
-    let lab = waiting_for_restart().await;
+    let lab = Lab::new();
+    wait_for_restart(&lab).await;
 
     lab.pm.kill("api").await.unwrap();
 
@@ -297,7 +296,8 @@ async fn stopping_a_script_that_waits_for_its_restart_keeps_it_stopped() {
 
 #[tokio::test]
 async fn dismissing_a_script_that_waits_for_its_restart_keeps_it_stopped() {
-    let lab = waiting_for_restart().await;
+    let lab = Lab::new();
+    wait_for_restart(&lab).await;
 
     lab.pm.dismiss("api");
 
@@ -308,7 +308,8 @@ async fn dismissing_a_script_that_waits_for_its_restart_keeps_it_stopped() {
 /// The restart that was waiting before the manual start must not come back after the stop.
 #[tokio::test]
 async fn stopping_a_script_started_by_hand_while_it_waited_keeps_it_stopped() {
-    let lab = waiting_for_restart().await;
+    let lab = Lab::new();
+    wait_for_restart(&lab).await;
     lab.pm
         .spawn(&lab.script("api", "sleep 30"), lab.cwd())
         .await
@@ -323,7 +324,8 @@ async fn stopping_a_script_started_by_hand_while_it_waited_keeps_it_stopped() {
 /// The same with a start in a terminal, which ends by itself.
 #[tokio::test]
 async fn a_run_in_a_terminal_replaces_the_restart_that_was_waiting() {
-    let lab = waiting_for_restart().await;
+    let lab = Lab::new();
+    wait_for_restart(&lab).await;
     let state = lab.state(lab.config(vec![lab.script("api", "true")]));
     PtyManager::new(UiEvents::none())
         .start_script("lab".into(), "api".into(), 80, 24, &state, &lab.pm)
@@ -333,4 +335,59 @@ async fn a_run_in_a_terminal_replaces_the_restart_that_was_waiting() {
 
     past_the_backoff().await;
     assert_eq!(starts(&lab), 1);
+}
+
+/// Stopping a script stops the ones that depend on it, too.
+#[tokio::test]
+async fn stopping_a_script_stops_a_dependent_that_waits_for_its_restart() {
+    let lab = Lab::new();
+    wait_for_restart(&lab).await;
+
+    lab.pm
+        .stop_script_graceful_with_timeout("db", &["api".into()], 1000)
+        .await
+        .unwrap();
+
+    past_the_backoff().await;
+    assert_eq!(starts(&lab), 1);
+}
+
+// ---- Starting while procman quits -----------------------------------------------------------
+//
+// Quitting takes as long as the slowest script. What starts meanwhile would be left behind.
+
+/// Start a script that needs a second to stop.
+async fn start_slow(lab: &Lab) {
+    let slow = lab.script("slow", &runs_until_stopped("slow", "sleep 1"));
+    lab.pm.spawn(&slow, lab.cwd()).await.unwrap();
+    assert!(wait_until(|| lab.has("slow.ready")).await);
+}
+
+#[tokio::test]
+async fn no_script_restarts_while_procman_quits() {
+    let lab = Lab::new();
+    start_slow(&lab).await;
+    wait_for_restart(&lab).await;
+
+    stop_all_scripts(&lab.state(lab.config(vec![])), &lab.pm).await;
+
+    past_the_backoff().await;
+    assert_eq!(starts(&lab), 1);
+}
+
+#[tokio::test]
+async fn no_script_starts_while_procman_quits() {
+    let lab = Lab::new();
+    start_slow(&lab).await;
+    let state = lab.state(lab.config(vec![]));
+    let start_late = async {
+        assert!(wait_until(|| lab.has("slow.stopping")).await);
+        let late = lab.script("late", "sleep 30");
+        lab.pm.spawn(&late, lab.cwd()).await
+    };
+
+    let ((), late) = tokio::join!(stop_all_scripts(&state, &lab.pm), start_late);
+
+    assert_eq!(lab.pm.running_count(), 0, "a script was left behind");
+    assert!(late.is_err());
 }
