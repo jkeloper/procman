@@ -288,7 +288,10 @@ impl ProcessManager {
     }
 
     /// Why a run must not start now, if so. `restart_of`: see `spawn_inner`.
-    fn check_start(&self, id: &str, restart_of: Option<u64>) -> Result<(), String> {
+    ///
+    /// Ask before ending a previous run: refusing a start must not cut short a
+    /// stop that is under way.
+    pub(crate) fn check_start(&self, id: &str, restart_of: Option<u64>) -> Result<(), String> {
         if self.quitting.load(Ordering::SeqCst) {
             return Err("procman is quitting".into());
         }
@@ -356,8 +359,6 @@ impl ProcessManager {
             }
         };
 
-        // Before the kill below: refusing the start must not cut short a stop
-        // that is under way.
         self.check_start(&script.id, restart_of)?;
 
         // Ensure previous instance is fully exited before respawning (UNI-2).
@@ -854,6 +855,7 @@ impl ProcessManager {
         cwd: Option<String>,
         timeout_ms: u64,
     ) -> Result<u32, String> {
+        self.check_start(&script.id, None)?;
         self.kill_with_timeout(&script.id, timeout_ms).await?;
         // log_clear is unnecessary here: kill() removed the DashMap entry
         // so the old LogBuffer is dropped; spawn_inner creates a fresh one.

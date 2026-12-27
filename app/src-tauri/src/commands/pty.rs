@@ -6,6 +6,7 @@ use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
@@ -38,7 +39,7 @@ pub struct PtyExitEvent {
 }
 
 /// WS9: PtyManager is now an I/O front-end. It owns only the master PTY
-/// handle (resize), the writer (keystrokes), and the scrollback buffer
+/// handle (resize), the input (keystrokes), and the scrollback buffer
 /// (snapshot). Process lifecycle — kill, crash classification, metrics,
 /// session-restore — is owned by `ProcessManager` via `register_pty` /
 /// `notify_pty_exit`. No `ChildKiller` is held here: kill routes through
@@ -47,7 +48,7 @@ pub struct PtyExitEvent {
 struct PtySession {
     info: PtySessionInfo,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    input: Sender<String>,
     buffer: Mutex<VecDeque<String>>,
 }
 
@@ -97,14 +98,10 @@ impl PtyManager {
             .sessions
             .get(id)
             .ok_or_else(|| format!("pty session not found: {id}"))?;
-        let mut writer = session
-            .writer
-            .lock()
-            .map_err(|_| "pty writer lock poisoned".to_string())?;
-        writer
-            .write_all(data.as_bytes())
-            .map_err(|e| format!("pty write: {e}"))?;
-        writer.flush().map_err(|e| format!("pty flush: {e}"))
+        session
+            .input
+            .send(data.to_string())
+            .map_err(|_| "the terminal is closed".to_string())
     }
 
     fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
@@ -179,6 +176,7 @@ impl PtyManager {
         let (script, cwd) = crate::commands::process::find_script(state, &project_id, &script_id)
             .await
             .ok_or_else(|| format!("script not found: {project_id}/{script_id}"))?;
+        pm.check_start(&script_id, None)?;
         // portable-pty would run the command in the home folder instead.
         if !std::path::Path::new(&cwd).is_dir() {
             return Err(format!("project folder not found: {cwd}"));
@@ -224,7 +222,7 @@ impl PtyManager {
                 return Err(format!("pty reader: {e}"));
             }
         };
-        let writer = match pair.master.take_writer() {
+        let mut writer = match pair.master.take_writer() {
             Ok(w) => w,
             Err(e) => {
                 let _ = killer.kill();
@@ -253,6 +251,18 @@ impl PtyManager {
             }
         };
 
+        // Writing blocks for as long as the program does not read its input. In a thread of its
+        // own that holds up nothing else, Stop and quitting least of all.
+        let (input, typed) = channel::<String>();
+        std::thread::spawn(move || {
+            for text in typed {
+                let written = writer.write_all(text.as_bytes());
+                if written.and_then(|()| writer.flush()).is_err() {
+                    break;
+                }
+            }
+        });
+
         let id = Uuid::new_v4().to_string();
         let info = PtySessionInfo {
             id: id.clone(),
@@ -265,7 +275,7 @@ impl PtyManager {
         let session = Arc::new(PtySession {
             info: info.clone(),
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            input,
             buffer: Mutex::new(VecDeque::new()),
         });
         self.sessions.insert(id.clone(), Arc::clone(&session));
