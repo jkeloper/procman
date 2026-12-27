@@ -39,15 +39,8 @@ export default function App() {
 function Shell() {
   const { settings, save } = useSettings();
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [forcedOnboarding, setForcedOnboarding] = useState(false);
-
-  // Show the overlay as soon as we know the user hasn't been onboarded.
-  useEffect(() => {
-    if (settings && !settings.onboarded && !onboardingOpen) {
-      setOnboardingOpen(true);
-    }
-  }, [settings, onboardingOpen]);
+  const onboardingOpen = forcedOnboarding || settings?.onboarded === false;
 
   // Open Settings via window-level event (command palette / hotkey).
   useEffect(() => {
@@ -57,7 +50,6 @@ function Shell() {
   }, []);
 
   const finishOnboarding = useCallback(() => {
-    setOnboardingOpen(false);
     if (settings && (!settings.onboarded || forcedOnboarding)) {
       save({ onboarded: true }, 0);
     }
@@ -73,10 +65,7 @@ function Shell() {
       <SettingsDialog
         open={settingsOpen}
         onOpenChange={setSettingsOpen}
-        onShowOnboarding={() => {
-          setForcedOnboarding(true);
-          setOnboardingOpen(true);
-        }}
+        onShowOnboarding={() => setForcedOnboarding(true)}
       />
     </>
   );
