@@ -154,12 +154,11 @@ pub async fn kill_process(
     runtime: tauri::State<'_, Arc<crate::runtime_state::RuntimeStore>>,
 ) -> Result<(), String> {
     let timeout_ms = shutdown_timeout_ms(&state).await;
-    let res = pm.kill_with_timeout(&script_id, timeout_ms).await;
-    // WS5: user-explicit stop — drop it from the session-restore set after the
-    // kill completes (kill() itself never touches last_running so restart /
-    // shutdown paths stay intact).
+    // WS5: user-explicit stop — drop it from the session-restore set (kill()
+    // itself never touches last_running so restart / shutdown paths stay
+    // intact). First, because procman may quit before the kill completes.
     runtime.mark_running(&script_id, false).await;
-    res
+    pm.kill_with_timeout(&script_id, timeout_ms).await
 }
 
 /// v3 고도화 6: Graceful stop. Resolves all scripts that declare
@@ -178,16 +177,15 @@ pub async fn stop_script_graceful(
 ) -> Result<(), String> {
     let dependents = resolve_dependents(&state, &script_id).await?;
     let timeout_ms = shutdown_timeout_ms(&state).await;
-    let res = pm
-        .stop_script_graceful_with_timeout(&script_id, &dependents, timeout_ms)
-        .await;
     // WS5: this stop also tears down the dependent chain — drop every script
-    // it stopped from the session-restore set (user-explicit stop).
+    // it stops from the session-restore set (user-explicit stop). First, see
+    // `kill_process`.
     for dep_id in &dependents {
         runtime.mark_running(dep_id, false).await;
     }
     runtime.mark_running(&script_id, false).await;
-    res
+    pm.stop_script_graceful_with_timeout(&script_id, &dependents, timeout_ms)
+        .await
 }
 
 /// Return every script id whose transitive `depends_on` graph contains

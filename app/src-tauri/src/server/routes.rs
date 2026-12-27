@@ -371,11 +371,11 @@ async fn stop_process(
     Path(id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
     let timeout_ms = shutdown_timeout_ms(&state).await;
-    let res = state.pm.kill_with_timeout(&id, timeout_ms).await;
     // WS5: remote stop is a user-explicit stop — drop it from the
     // session-restore set (kill() leaves last_running untouched on purpose).
+    // First: if the phone hangs up during the kill, this does not go on.
     state.pm.runtime_store().mark_running(&id, false).await;
-    match res {
+    match state.pm.kill_with_timeout(&id, timeout_ms).await {
         Ok(_) => {
             state.audit.record("stop", &id, true, None).await;
             Ok(StatusCode::NO_CONTENT)
