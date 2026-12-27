@@ -818,9 +818,13 @@ async fn starts_after_saving(before: Option<AutoRestartPolicy>, now: serde_json:
     save_in_editor(&lab, &state, "api", json!({ "autoRestartPolicy": now }));
     std::fs::write(lab.dir.path().join("crash"), "").unwrap();
 
+    starts_before_giving_up(&lab).await
+}
+
+async fn starts_before_giving_up(lab: &Lab) -> usize {
     let given_up = |run: &ProcessSnapshot| run.status == RuntimeStatus::Crashed;
     assert!(wait_until(|| lab.pm.list().iter().any(given_up)).await);
-    starts(&lab)
+    starts(lab)
 }
 
 #[tokio::test]
@@ -831,6 +835,19 @@ async fn turning_auto_restart_on_or_off_counts_for_the_script_that_is_running() 
         starts_after_saving(None, twice)
     );
     assert_eq!((off, on), (1, 3));
+}
+
+/// A script that crashes at once waits most of the time.
+#[tokio::test]
+async fn a_restart_policy_counts_for_the_script_that_waits_for_its_restart() {
+    let lab = Lab::new();
+    wait_for_restart(&lab).await;
+    let state = Arc::new(lab.state(lab.config(vec![crashes(&lab, 99)])));
+
+    let once = json!({ "enabled": true, "max_retries": 1, "backoff_ms": 250, "jitter_ms": 0 });
+    save_in_editor(&lab, &state, "api", json!({ "autoRestartPolicy": once }));
+
+    assert_eq!(starts_before_giving_up(&lab).await, 2);
 }
 
 /// Stopping a script stops the ones that depend on it, too.
