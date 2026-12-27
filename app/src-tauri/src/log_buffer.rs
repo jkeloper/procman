@@ -83,10 +83,6 @@ impl LogBuffer {
         self.buf.len()
     }
 
-    pub fn clear(&mut self) {
-        self.buf.clear();
-    }
-
     /// Reclaim the backing allocation down to the lines actually held. Called
     /// when an entry becomes a retained `Crashed` post-mortem: its pid is dead
     /// so the buffer gets no further pushes, yet it would otherwise pin its

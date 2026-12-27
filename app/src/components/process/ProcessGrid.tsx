@@ -199,7 +199,7 @@ export function ProcessGrid({ projectId, projectPath, onScriptsChanged }: Props)
     });
   }
 
-  // Stop from the row's Stop button: confirm, then clear log + kill.
+  // Stop from the row's Stop button.
   async function handleStopClick(s: Script) {
     const ok = await confirm({
       title: `Stop "${s.name}"?`,
@@ -207,10 +207,7 @@ export function ProcessGrid({ projectId, projectPath, onScriptsChanged }: Props)
       confirmLabel: 'Stop',
       destructive: true,
     });
-    if (ok) withBusy(s.id, async () => {
-      await api.clearLog(s.id);
-      await api.killProcess(s.id);
-    });
+    if (ok) withBusy(s.id, () => api.killProcess(s.id));
   }
 
   // Double-click toggles start/stop, guarded against drags + busy rows.

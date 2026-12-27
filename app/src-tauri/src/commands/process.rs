@@ -287,12 +287,3 @@ pub async fn log_snapshot(
         .clamp(1, LOG_SNAPSHOT_LIMIT_MAX);
     Ok(pm.log_tail(&script_id, limit))
 }
-
-#[tauri::command]
-pub async fn clear_log(
-    script_id: String,
-    pm: tauri::State<'_, ProcessManager>,
-) -> Result<(), String> {
-    pm.log_clear(&script_id);
-    Ok(())
-}

@@ -237,7 +237,6 @@ pub fn run() {
             commands::runtime_snapshot,
             commands::runtime_ports,
             commands::log_snapshot,
-            commands::clear_log,
             // Ports
             commands::list_ports,
             commands::kill_port,

@@ -948,9 +948,8 @@ impl ProcessManager {
         timeout_ms: u64,
     ) -> Result<u32, String> {
         self.kill_with_timeout(&script.id, timeout_ms).await?;
-        // log_clear is unnecessary here: kill() removed the DashMap entry
-        // so the old LogBuffer is dropped; spawn_inner creates a fresh one.
-        // It also ended what belongs to the script. If a declared port is still
+        // That dropped the entry and its LogBuffer; spawn_inner creates a fresh
+        // one. It also ended what belongs to the script. If a declared port is still
         // taken, its holder cannot be told to be the script's: leave it alone.
         if !script.ports.is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(300)).await;
@@ -1221,15 +1220,6 @@ impl ProcessManager {
                 run.remove();
             }
             Entry::Vacant(_) => drop(self.restarts.remove(id)),
-        }
-    }
-
-    /// Clear the log buffer for a given script. No-op if the script
-    /// isn't currently tracked (e.g. stopped processes already lost
-    /// their buffer when the watcher removed the entry).
-    pub fn log_clear(&self, id: &str) {
-        if let Some(m) = self.procs.get(id) {
-            m.log_buffer.lock().unwrap().clear();
         }
     }
 
