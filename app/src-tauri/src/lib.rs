@@ -302,7 +302,7 @@ pub fn run() {
                     }
                     // Closing the main window ends the app: ask as ⌘Q does.
                     if let Some(pm) = window.try_state::<ProcessManager>() {
-                        if pm.running_count() > 0 {
+                        if pm.running_count() > 0 || pm.is_stopping() {
                             api.prevent_close();
                             quit::request();
                         }

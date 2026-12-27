@@ -93,15 +93,16 @@ extern "C-unwind" fn should_terminate(
     reply
 }
 
-/// `TerminateLater`: once the scripts are stopped.
+/// `TerminateLater`: once the scripts are stopped. `stopping`: a stop that the user has asked for
+/// is not over yet, though its script may be.
 fn decide(
     running: usize,
-    _stopping: bool,
+    stopping: bool,
     confirm: impl FnOnce(usize) -> bool,
 ) -> NSApplicationTerminateReply {
-    if running == 0 {
+    if running == 0 && !stopping {
         NSApplicationTerminateReply::TerminateNow
-    } else if confirm(running) {
+    } else if running == 0 || confirm(running) {
         NSApplicationTerminateReply::TerminateLater
     } else {
         NSApplicationTerminateReply::TerminateCancel
