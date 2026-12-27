@@ -29,8 +29,11 @@ const projects: Project[] = [
   { id: 'p1', name: 'shop', path: '/shop', scripts: [script('web'), script('redis')] },
 ];
 const reason = 'port :6379 is already used by pid 4711 (redis-server)';
+let webIsUp: Promise<void>;
 
 beforeEach(() => {
+  webIsUp = Promise.resolve();
+  invoke.mockReset();
   invoke.mockImplementation(async (command: string, args?: { scriptId?: string }) => {
     const members = ['web', 'redis'].map((script_id) => ({ project_id: 'p1', script_id }));
     switch (command) {
@@ -38,6 +41,7 @@ beforeEach(() => {
         return ['web', 'redis'];
       case 'spawn_process':
         if (args?.scriptId === 'redis') throw reason;
+        await webIsUp;
         return 4242;
       case 'list_groups':
         return [{ id: 'g1', name: 'Morning', members }];
@@ -73,4 +77,22 @@ it.each([
 
   expect(screen.getByText(`shop/redis: ${reason}`)).toBeInTheDocument();
   expect(screen.queryByText(/shop\/web:/)).toBeNull();
+});
+
+// A script waits up to 30 s for those it depends on. Closing the dialog empties the list of what
+// to offer at the next launch, so it must not stay open while scripts are already starting.
+it('the last session is started without waiting for its slowest script', async () => {
+  webIsUp = new Promise(() => {});
+  render(
+    <ToastProvider>
+      <RestorePrompt projects={projects} />
+    </ToastProvider>,
+  );
+  const start = await screen.findByText('Start all (2)');
+  await act(async () => void fireEvent.click(start));
+
+  expect(screen.getByText(`shop/redis: ${reason}`)).toBeInTheDocument();
+  expect(screen.queryByRole('dialog')).toBeNull();
+  const emptied = invoke.mock.calls.filter(([command]) => command === 'clear_last_running');
+  expect(emptied).toHaveLength(1);
 });
