@@ -17,9 +17,9 @@
 //   - **FTS5**: a contentless-ish "logs_fts" external-content virtual table
 //     mirrors the `line` column. Triggers on INSERT/DELETE keep it in sync.
 //   - **Retention**: after each batch we measure how much of the DB is in use;
-//     if over 100 MB we DELETE the oldest 10% and drop them from the search
-//     index. VACUUM is NOT run — it requires an exclusive lock and the next
-//     inserts fill the freed pages anyway, so the file stays at its size.
+//     while it is over 100 MB we DELETE the oldest 10% and drop them from the
+//     search index. VACUUM is NOT run — it requires an exclusive lock and the
+//     next inserts fill the freed pages anyway, so the file stays at its size.
 //   - **Failure mode**: if the DB init fails at startup, `append()` silently
 //     drops lines. The ring buffer keeps working so the UI is unaffected.
 
@@ -127,7 +127,7 @@ pub fn init(db_path: PathBuf) -> Result<(), String> {
 
     std::thread::Builder::new()
         .name("procman-log-writer".into())
-        .spawn(move || writer_loop(writer, rx))
+        .spawn(move || writer_loop(writer, rx, MAX_DB_BYTES))
         .map_err(|e| format!("spawn writer: {e}"))?;
     Ok(())
 }
@@ -322,7 +322,7 @@ pub fn stats() -> Result<StorageStats, String> {
 }
 
 /// Writer thread entry point. Owns the RW connection and drains the channel.
-fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<LogLineRecord>) {
+fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<LogLineRecord>, max_bytes: u64) {
     let mut buf: Vec<LogLineRecord> = Vec::with_capacity(FLUSH_BATCH_THRESHOLD);
     let mut last_flush = Instant::now();
     loop {
@@ -351,7 +351,7 @@ fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<LogLineRecord
                     log::warn!("log_storage: flush failed: {e}");
                 }
                 buf.clear();
-                if let Err(e) = enforce_retention(&mut conn, MAX_DB_BYTES) {
+                if let Err(e) = enforce_retention(&mut conn, max_bytes) {
                     log::warn!("log_storage: retention failed: {e}");
                 }
             }
@@ -417,31 +417,27 @@ fn compact_search_index(conn: &Connection) -> rusqlite::Result<()> {
 }
 
 fn enforce_retention(conn: &mut Connection, max_bytes: u64) -> Result<(), String> {
-    if used_bytes(conn)? <= max_bytes {
-        return Ok(());
-    }
-    // Delete the oldest fraction of rows. Two-step: pick the cutoff id
-    // (O(1) after COUNT) then DELETE ... WHERE id <= cutoff. This is far
-    // cheaper than `DELETE ... ORDER BY ts_ms LIMIT N` on big tables.
-    let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
-        .map_err(|e| format!("count: {e}"))?;
-    if total <= 0 {
-        return Ok(());
-    }
-    let trim = ((total as f64) * RETENTION_TRIM_FRACTION).ceil() as i64;
-    let trim = trim.max(1);
-    // OFFSET `trim-1` gives the id of the `trim`-th-oldest row; we delete
-    // everything <= that id. If trim > total the subselect returns NULL
-    // and the DELETE removes zero rows (safe).
-    let cutoff: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM logs ORDER BY id ASC LIMIT 1 OFFSET ?1",
-            params![trim - 1],
-            |r| r.get(0),
-        )
-        .ok();
-    if let Some(cutoff) = cutoff {
+    // Once is enough, unless the oldest lines are short and the new ones long.
+    while used_bytes(conn)? > max_bytes {
+        // Delete the oldest fraction of rows. Two-step: pick the cutoff id
+        // (O(1) after COUNT) then DELETE ... WHERE id <= cutoff. This is far
+        // cheaper than `DELETE ... ORDER BY ts_ms LIMIT N` on big tables.
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
+            .map_err(|e| format!("count: {e}"))?;
+        if total <= 0 {
+            return Ok(());
+        }
+        let trim = ((total as f64) * RETENTION_TRIM_FRACTION).ceil() as i64;
+        // OFFSET `trim-1` gives the id of the `trim`-th-oldest row; we delete
+        // everything <= that id.
+        let cutoff: i64 = conn
+            .query_row(
+                "SELECT id FROM logs ORDER BY id ASC LIMIT 1 OFFSET ?1",
+                params![trim - 1],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("cutoff: {e}"))?;
         conn.execute("DELETE FROM logs WHERE id <= ?1", params![cutoff])
             .map_err(|e| format!("delete: {e}"))?;
         compact_search_index(conn).map_err(|e| format!("merge: {e}"))?;
@@ -566,6 +562,51 @@ mod tests {
         assert_eq!(count(&conn, "SELECT MAX(ts_ms) FROM logs") + 1, newest.end);
         let found = "SELECT COUNT(*) FROM logs_fts WHERE logs_fts MATCH 'items'";
         assert_eq!(count(&conn, found), rows);
+    }
+
+    /// A tenth of the short old lines makes less room than a few long new ones need.
+    #[test]
+    fn long_lines_after_a_history_of_short_ones_do_not_make_the_file_grow() {
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        let (mut conn, tmp) = fresh_conn();
+        let mut write = |lines: i64, line: &dyn Fn(i64) -> String| {
+            let batch: Vec<_> = (0..lines)
+                .map(|n| rec(n, "web", n as u64, &line(n)))
+                .collect();
+            flush(&mut conn, &batch).unwrap();
+            let used = used_bytes(&conn).unwrap();
+            enforce_retention(&mut conn, LIMIT).unwrap();
+            used
+        };
+        while write(1000, &|n| format!("GET /api/items/{n} 200")) <= LIMIT {}
+
+        for _ in 0..20 {
+            write(40, &|n| {
+                format!("{{\"id\":{n},\"stock\":{}}},", n % 7).repeat(400)
+            });
+        }
+
+        let file = std::fs::metadata(tmp.path().join("logs.db")).unwrap().len();
+        assert!(file * 2 <= LIMIT * 3, "the file grew to {file} bytes");
+    }
+
+    /// The way every line takes: through the queue to the writer thread.
+    #[test]
+    fn the_writer_keeps_the_history_at_its_limit() {
+        const LIMIT: u64 = 1024 * 1024;
+        let (conn, tmp) = fresh_conn();
+        let (lines, queue) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
+        let writer = std::thread::spawn(move || writer_loop(conn, queue, LIMIT));
+
+        for n in 0..20_000 {
+            let line = format!("GET /api/items/{n} 200");
+            lines.send(rec(n, "web", n as u64, &line)).unwrap();
+        }
+        drop(lines);
+        writer.join().unwrap();
+
+        let used = used_bytes(&open_conn(&tmp.path().join("logs.db")).unwrap()).unwrap();
+        assert!(used * 2 <= LIMIT * 3, "{used} bytes are in use");
     }
 
     #[test]
