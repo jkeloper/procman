@@ -895,7 +895,6 @@ impl ProcessManager {
         cwd: Option<String>,
         timeout_ms: u64,
     ) -> Result<u32, String> {
-        self.check_start(&script.id, None)?;
         self.kill_with_timeout(&script.id, timeout_ms).await?;
         // log_clear is unnecessary here: kill() removed the DashMap entry
         // so the old LogBuffer is dropped; spawn_inner creates a fresh one.
