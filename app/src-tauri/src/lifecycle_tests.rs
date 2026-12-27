@@ -16,6 +16,7 @@ use std::future::Future;
 use std::net::TcpListener;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::task::JoinHandle;
 
 async fn start_in_terminal(lab: &Lab, state: &AppState, id: &str) -> Result<Terminal, String> {
     let terminals = PtyManager::new(UiEvents::none());
@@ -596,9 +597,9 @@ async fn a_script_that_is_told_to_stop_is_not_offered_at_the_next_launch() {
     assert_eq!(group.map(|next| next.offered), [[""; 0]; 2]);
 }
 
-/// The start puts the script into that list after the stop has taken it out.
-#[tokio::test]
-async fn a_script_that_is_stopped_while_it_starts_is_not_offered_at_the_next_launch() {
+/// The start puts the script into that list after the stop has taken it out. `then` happens to
+/// whoever asked for the stop.
+async fn stop_while_it_starts(then: fn(&JoinHandle<Result<(), String>>)) {
     let lab = Lab::new();
     let list = lab.pm.runtime_store();
     let saving = list.being_saved().await;
@@ -609,12 +610,29 @@ async fn a_script_that_is_stopped_while_it_starts_is_not_offered_at_the_next_lau
     let (script, cwd) = (lab.script("api", "sleep 30"), lab.cwd());
     let start = tokio::spawn(async move { again.spawn(&script, cwd).await });
     assert!(wait_until(|| lab.pm.is_live("api")).await);
+    then(&stop);
     drop(saving);
 
     start.await.unwrap().unwrap();
-    stop.await.unwrap().unwrap();
-    assert!(!lab.pm.is_live("api"));
-    assert_eq!(list.snapshot().await.last_running, [""; 0]);
+    assert!(wait_until(|| !lab.pm.is_live("api")).await, "still running");
+    let not_offered = async {
+        while !list.snapshot().await.last_running.is_empty() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    let waited = tokio::time::timeout(Duration::from_secs(5), not_offered).await;
+    assert!(waited.is_ok(), "offered at the next launch");
+}
+
+#[tokio::test]
+async fn a_script_that_is_stopped_while_it_starts_is_not_offered_at_the_next_launch() {
+    stop_while_it_starts(|_| {}).await;
+}
+
+/// Such as a phone that has lost its connection.
+#[tokio::test]
+async fn a_script_that_is_stopped_while_it_starts_stays_stopped_if_whoever_asked_is_gone() {
+    stop_while_it_starts(JoinHandle::abort).await;
 }
 
 /// Its scripts are stopped, too, and procman may quit before that is over.
@@ -624,8 +642,12 @@ async fn what_is_deleted_is_gone_at_the_next_launch() {
         next_launches("delete_script", json!({ "projectId": "lab", "id": "slow" })),
         next_launches("delete_project", json!({ "id": "lab" })),
     );
-    assert_eq!(script.map(|next| next.scripts), [["db", "web"]; 2]);
-    assert_eq!(project.map(|next| next.scripts), [[""; 0]; 2]);
+    for next in &script {
+        assert_eq!(next.scripts, ["db", "web"]);
+        assert_eq!(next.offered, ["db", "web"]);
+    }
+    assert_eq!(project.each_ref().map(|next| &next.scripts), [&[""; 0]; 2]);
+    assert_eq!(project[1].offered, ["db"], "only what was started again");
 }
 
 /// What the page gets for `command` at some `moment` of a stop.
@@ -935,6 +957,38 @@ async fn stopping_a_script_that_has_given_up_leaves_it_as_it_is() {
     );
 }
 
+/// It fails because another member is stopped first, such as its database.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_member_that_gives_up_during_a_group_stop_is_stopped_like_the_others() {
+    let lab = Arc::new(Lab::new());
+    let until_told = "until [ -e go ]; do sleep 0.02; done";
+    let db = lab.script("db", &runs_until_stopped("db", until_told));
+    let mut api = crashes(&lab, 99);
+    api.command = "until [ -e db.stopping ]; do sleep 0.02; done; exit 1".into();
+    api.auto_restart_policy.as_mut().unwrap().max_retries = 1;
+    for script in [&db, &api] {
+        lab.pm.spawn(script, lab.cwd()).await.unwrap();
+    }
+    assert!(wait_until(|| lab.has("db.ready")).await);
+    let mut config = lab.config(vec![db, api]);
+    config.settings.shutdown_timeout_ms = 10_000;
+    config.groups = vec![group_all(&["api", "db"])];
+    let state = Arc::new(lab.state(config));
+
+    let page = Arc::clone(&lab);
+    let all = json!({ "id": "all" });
+    let stop =
+        tokio::task::spawn_blocking(move || call_from_page(&page, &state, "stop_group", all));
+    assert!(wait_until(|| has_given_up(&lab)).await);
+    std::fs::write(lab.dir.path().join("go"), "").unwrap();
+    stop.await.unwrap();
+
+    let left = lab.pm.list().into_iter().map(|run| (run.id, run.status));
+    assert_eq!(left.collect::<Vec<_>>(), []);
+    let offered = lab.pm.runtime_store().snapshot().await.last_running;
+    assert_eq!(offered, [""; 0]);
+}
+
 #[tokio::test]
 async fn dismissing_leaves_a_running_script_alone() {
     let lab = Lab::new();
@@ -1088,9 +1142,13 @@ async fn starts_after_saving(
     starts_before_giving_up(&lab).await
 }
 
-async fn starts_before_giving_up(lab: &Lab) -> usize {
+fn has_given_up(lab: &Lab) -> bool {
     let given_up = |run: &ProcessSnapshot| run.status == RuntimeStatus::Crashed;
-    assert!(wait_until(|| lab.pm.list().iter().any(given_up)).await);
+    lab.pm.list().iter().any(given_up)
+}
+
+async fn starts_before_giving_up(lab: &Lab) -> usize {
+    assert!(wait_until(|| has_given_up(lab)).await);
     starts(lab)
 }
 
