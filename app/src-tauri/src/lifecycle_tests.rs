@@ -265,6 +265,7 @@ async fn stopping_a_script_ends_a_server_that_a_daemon_runs_for_it() {
         "terminal shell titled",
         "terminal watched",
         "terminal watched runner",
+        "screen watched",
         "runner",
         "opened",
     ] {

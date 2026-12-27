@@ -377,11 +377,18 @@ fn stand_in_server() {
             inner.spawn().unwrap().wait().unwrap();
         }
         // An editor, tmux or overmind: a terminal that has the environment of its opener. tmux
-        // ignores these signals. It resets SIGTSTP for what it runs, but not the other two.
-        "terminal" => {
+        // ignores these signals. It resets SIGTSTP for what it runs, but not the other two. With
+        // `screen` it is the other way round.
+        "terminal" | "screen" => {
             let _requests = socket_file();
-            let ignore = |signal| unsafe { libc::signal(signal, libc::SIG_IGN) };
-            [libc::SIGTTIN, libc::SIGTTOU].map(ignore);
+            let ignore = |signal| unsafe {
+                libc::signal(signal, libc::SIG_IGN);
+            };
+            let handed_on = match layer {
+                "terminal" => vec![libc::SIGTTIN, libc::SIGTTOU],
+                _ => vec![libc::SIGTSTP],
+            };
+            handed_on.into_iter().for_each(ignore);
             let pty = portable_pty::native_pty_system();
             let pty = pty.openpty(portable_pty::PtySize::default()).unwrap();
             let mut command = portable_pty::CommandBuilder::new(inner.get_program());
