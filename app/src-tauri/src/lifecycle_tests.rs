@@ -869,6 +869,25 @@ async fn restarting_opening_a_terminal_and_quitting_wait_for_a_start_that_is_und
     assert!(waits_for_a_start(&lab, quit).await, "quit");
 }
 
+/// For example by a double click. The second one waits, and then finds the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_terminal_that_is_opened_twice_at_once_is_one_terminal() {
+    let lab = Lab::new();
+    let state = Arc::new(lab.state(lab.config(vec![lab.script("api", "sleep 30")])));
+    let terminals = PtyManager::new(UiEvents::none());
+    let open = || {
+        let (terminals, state, pm) = (terminals.clone(), Arc::clone(&state), lab.pm.clone());
+        tokio::spawn(async move {
+            let opened = terminals.start_script("lab".into(), "api".into(), 80, 24, &state, &pm);
+            opened.await.unwrap().id
+        })
+    };
+
+    let (first, second) = tokio::join!(open(), open());
+
+    assert_eq!(first.unwrap(), second.unwrap());
+}
+
 #[tokio::test]
 async fn turning_auto_restart_off_cancels_the_restart_that_is_waiting() {
     let lab = Lab::new();
