@@ -842,6 +842,7 @@ async fn a_script_whose_restart_in_its_terminal_fails_is_offered_at_the_next_lau
     let restarted = terminal.restart("web", &lab, &state).await;
 
     assert!(restarted.is_err(), "there is no folder to run in");
+    assert!(!lab.pm.is_live("web"), "it runs on without its terminal");
     let offered = lab.pm.runtime_store().snapshot().await.last_running;
     assert_eq!(offered, ["web"]);
 }
