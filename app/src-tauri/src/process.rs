@@ -1152,6 +1152,11 @@ impl ProcessManager {
             .count()
     }
 
+    /// Whether a stop is under way. Its script need not be running any more.
+    pub fn is_stopping(&self) -> bool {
+        !self.stops_in_flight.is_empty()
+    }
+
     /// S3: Search the log ring buffer for a given script.
     pub fn log_search(
         &self,

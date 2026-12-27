@@ -71,7 +71,9 @@ extern "C-unwind" fn should_terminate(
     else {
         return NSApplicationTerminateReply::TerminateNow;
     };
-    let reply = decide(pm.running_count(), |running| confirm(ns_app, running));
+    let reply = decide(pm.running_count(), pm.is_stopping(), |running| {
+        confirm(ns_app, running)
+    });
     if reply == NSApplicationTerminateReply::TerminateLater {
         // The window stays alive until the scripts have ended, and shows it.
         let app = app.clone();
@@ -92,7 +94,11 @@ extern "C-unwind" fn should_terminate(
 }
 
 /// `TerminateLater`: once the scripts are stopped.
-fn decide(running: usize, confirm: impl FnOnce(usize) -> bool) -> NSApplicationTerminateReply {
+fn decide(
+    running: usize,
+    _stopping: bool,
+    confirm: impl FnOnce(usize) -> bool,
+) -> NSApplicationTerminateReply {
     if running == 0 {
         NSApplicationTerminateReply::TerminateNow
     } else if confirm(running) {
@@ -132,16 +138,26 @@ mod tests {
     fn quitting_asks_while_scripts_run_and_goes_by_the_answer() {
         let unasked = |_| panic!("nothing runs, so there is nothing to ask");
         assert_eq!(
-            decide(0, unasked),
+            decide(0, false, unasked),
             NSApplicationTerminateReply::TerminateNow
         );
         assert_eq!(
-            decide(2, |running| running == 2),
+            decide(2, false, |running| running == 2),
             NSApplicationTerminateReply::TerminateLater
         );
         assert_eq!(
-            decide(2, |_| false),
+            decide(2, false, |_| false),
             NSApplicationTerminateReply::TerminateCancel
+        );
+    }
+
+    /// The window would hang if quitting waited for it at the very end.
+    #[test]
+    fn quitting_waits_for_the_rest_of_a_stop_without_asking() {
+        let unasked = |_| panic!("the user has stopped the script already");
+        assert_eq!(
+            decide(0, true, unasked),
+            NSApplicationTerminateReply::TerminateLater
         );
     }
 }
