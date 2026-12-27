@@ -1257,10 +1257,13 @@ async fn a_run_in_a_terminal_replaces_the_one_that_is_running() {
 /// Do `action` while another start of `api` is just being made, for example an automatic restart.
 /// Whether it waited for that.
 async fn waits_for_a_start(lab: &Lab, action: impl Future<Output = ()>) -> bool {
+    // An action that does not wait must be through before the start is, even on a busy computer.
+    // Ending a run would take it too long.
+    lab.pm.kill("api").await.unwrap();
     let finished = Cell::new(false);
     let start = async {
         let _claim = lab.pm.claim_start("api").await;
-        tokio::time::sleep(Duration::from_millis(200)).await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
         finished.set(true);
     };
     let action = async {
