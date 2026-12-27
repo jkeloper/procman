@@ -1030,6 +1030,14 @@ impl ProcessManager {
             .collect()
     }
 
+    /// Without the terminally crashed entries that are kept for their logs.
+    pub fn running_count(&self) -> usize {
+        self.procs
+            .iter()
+            .filter(|entry| entry.status == RuntimeStatus::Running)
+            .count()
+    }
+
     /// S3: Search the log ring buffer for a given script.
     pub fn log_search(
         &self,
@@ -1085,12 +1093,16 @@ impl ProcessManager {
         }
     }
 
-    /// E1: Kill all running processes. Used during graceful shutdown.
+    /// E1: Stop all scripts, for quitting. All at once, so that it takes one
+    /// timeout at most and not one per script.
     pub async fn kill_all_with_timeout(&self, timeout_ms: u64) {
         let ids: Vec<String> = self.procs.iter().map(|e| e.key().clone()).collect();
+        let mut stops = tokio::task::JoinSet::new();
         for id in ids {
-            let _ = self.kill_with_timeout(&id, timeout_ms).await;
+            let pm = self.clone();
+            stops.spawn(async move { pm.kill_with_timeout(&id, timeout_ms).await });
         }
+        while stops.join_next().await.is_some() {}
     }
 
     /// v3 고도화 6: Graceful shutdown ordering.

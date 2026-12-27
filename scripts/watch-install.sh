@@ -48,6 +48,6 @@ fswatch -o -l 2 \
   if "$SCRIPT_DIR/install.sh" $MODE_FLAG --no-run; then
     echo "✓ $(date +%H:%M:%S) procman updated"
   else
-    echo "✗ build failed — keeping previous install"
+    echo "✗ not installed — keeping the previous version"
   fi
 done

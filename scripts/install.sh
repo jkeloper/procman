@@ -72,18 +72,20 @@ if [[ ! -d "$BUILT" ]]; then
 fi
 
 echo "▶ Installing to $INSTALLED_PATH..."
-# Gracefully quit procman so RunEvent::Exit kills all managed
-# process groups. osascript triggers the proper AppKit lifecycle;
-# pkill is a fallback if the app doesn't respond to AppleEvents.
-osascript -e 'quit app "procman"' 2>/dev/null || true
-# Wait up to 3 seconds for procman to exit and clean up children.
-for i in 1 2 3 4 5 6; do
-  pgrep -x procman >/dev/null 2>&1 || break
-  sleep 0.5
-done
-# Force-kill if it's still hanging.
-pkill -9 -x procman 2>/dev/null || true
-sleep 0.3
+# Quit a running procman first. It asks before it stops running scripts, so the
+# answer can be no. Never force it: its scripts would run on without an owner.
+is_running() { pgrep -f "$INSTALLED_PATH/Contents/MacOS/" >/dev/null; }
+if is_running; then
+  osascript -e 'quit app "procman"' 2>/dev/null || true
+  for _ in 1 2 3 4 5 6; do
+    is_running || break
+    sleep 0.5
+  done
+  if is_running; then
+    echo "✗ procman is still running — nothing was installed" >&2
+    exit 1
+  fi
+fi
 
 rm -rf "$INSTALLED_PATH"
 cp -R "$BUILT" "$INSTALLED_PATH"

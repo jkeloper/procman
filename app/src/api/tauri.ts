@@ -158,7 +158,6 @@ export const api = {
   logSnapshot: (scriptId: string, limit?: number) =>
     call('log_snapshot', { scriptId, limit: limit ?? null }, z.array(LogLineSchema)),
   clearLog: (scriptId: string) => callRaw<null>('clear_log', { scriptId }),
-  forceQuit: () => callRaw<null>('force_quit', {}),
 
   // Persistent log search (Worker K). `query` is FTS5 MATCH syntax; empty
   // string returns the most-recent N rows respecting the optional filters.

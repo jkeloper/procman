@@ -195,10 +195,13 @@ async fn quitting_gives_a_script_in_a_terminal_the_configured_time_to_finish() {
 async fn quitting_stops_all_scripts_at_the_same_time() {
     let lab = Lab::new();
     // Each one finishes only after the other one was told to stop, too.
-    let wait_for =
-        |id: &str| format!("until [ -e {id}.stopping ]; do sleep 0.05; done; touch both");
-    let web = lab.script("web", &runs_until_stopped("web", &wait_for("api")));
-    let api = lab.script("api", &runs_until_stopped("api", &wait_for("web")));
+    let waits_for = |id: &str, other: &str| {
+        let clean_up =
+            format!("until [ -e {other}.stopping ]; do sleep 0.05; done; touch {id}.done");
+        lab.script(id, &runs_until_stopped(id, &clean_up))
+    };
+    let web = waits_for("web", "api");
+    let api = waits_for("api", "web");
     for script in [&web, &api] {
         lab.pm.spawn(script, lab.cwd()).await.unwrap();
     }
@@ -206,5 +209,6 @@ async fn quitting_stops_all_scripts_at_the_same_time() {
 
     stop_all_scripts(&lab.state(lab.config(vec![web, api])), &lab.pm).await;
 
-    assert!(lab.has("both"), "one was cut off before the other was told");
+    let finished = (lab.has("web.done"), lab.has("api.done"));
+    assert_eq!(finished, (true, true), "one had to wait for the other");
 }

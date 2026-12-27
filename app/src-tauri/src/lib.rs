@@ -105,6 +105,7 @@ pub fn run() {
             scheduler::start_scheduler(app.state::<Arc<AppState>>().inner().clone(), pm.clone());
             app.manage(pm);
             app.manage(commands::pty::PtyManager::new(ui));
+            quit::install(app.handle());
 
             // Remote server state (bearer token loaded from runtime_state).
             let rs = app.state::<Arc<RuntimeStore>>().inner().clone();
@@ -234,7 +235,6 @@ pub fn run() {
             commands::runtime_ports,
             commands::log_snapshot,
             commands::clear_log,
-            commands::force_quit,
             // Ports
             commands::list_ports,
             commands::kill_port,
@@ -293,32 +293,16 @@ pub fn run() {
             commands::kill_all_pty_sessions,
         ])
         .on_window_event(|window, event| {
-            use tauri::Emitter;
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if window.label() != "main" {
                         return;
                     }
+                    // Closing the main window ends the app: ask as ⌘Q does.
                     if let Some(pm) = window.try_state::<ProcessManager>() {
-                        // WS9: PTY processes are now ProcessManager entries
-                        // (registered via `register_pty`), so `pm.list()`
-                        // already counts them. We must NOT add the PtyManager's
-                        // I/O-session count on top or running PTYs would be
-                        // double-counted in the confirm-quit prompt.
-                        //
-                        // WS2: `procs` also retains terminally-crashed entries
-                        // (so their post-mortem logs survive), and `list()`
-                        // returns them. Count only `Running` entries so a stale
-                        // crashed card never produces a spurious "N running —
-                        // confirm quit?" prompt that blocks a clean close.
-                        let count = pm
-                            .list()
-                            .iter()
-                            .filter(|s| s.status == process::RuntimeStatus::Running)
-                            .count();
-                        if count > 0 {
+                        if pm.running_count() > 0 {
                             api.prevent_close();
-                            let _ = window.emit("procman://confirm-quit", count);
+                            quit::request();
                         }
                     }
                 }
@@ -337,13 +321,6 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
-            // Kill every managed process when procman itself is
-            // shutting down — whether via ⌘Q, Dock quit, OS logout,
-            // or Activity Monitor TERM. Without this children get
-            // reparented to launchd and keep holding their ports.
-            // We do this on Exit (fires after ExitRequested is
-            // approved) so the quit guard still has a chance to
-            // interrupt via prevent_exit.
             if let tauri::RunEvent::Exit = event {
                 // Flush runtime state synchronously before quit so a last-moment
                 // `mark_running` (a script started/stopped within the 500ms
@@ -363,6 +340,8 @@ pub fn run() {
                     app_handle.try_state::<Arc<AppState>>(),
                     app_handle.try_state::<ProcessManager>(),
                 ) {
+                    // Usually `quit` has stopped them already. This is for the ways out that
+                    // do not ask, such as the updater's relaunch.
                     tauri::async_runtime::block_on(quit::stop_all_scripts(&state, &pm));
                 }
             }

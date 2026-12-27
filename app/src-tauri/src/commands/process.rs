@@ -21,7 +21,7 @@ pub(crate) async fn find_script(
     Some((script, proj.path.clone()))
 }
 
-async fn shutdown_timeout_ms(state: &AppState) -> u64 {
+pub(crate) async fn shutdown_timeout_ms(state: &AppState) -> u64 {
     let guard = state.config.lock().await;
     crate::types::clamp_shutdown_timeout_ms(guard.settings.shutdown_timeout_ms)
 }
@@ -296,24 +296,5 @@ pub async fn clear_log(
     pm: tauri::State<'_, ProcessManager>,
 ) -> Result<(), String> {
     pm.log_clear(&script_id);
-    Ok(())
-}
-
-/// E1: Kill all running processes and exit the app.
-#[tauri::command]
-pub async fn force_quit(
-    state: tauri::State<'_, Arc<AppState>>,
-    pm: tauri::State<'_, ProcessManager>,
-    pty: tauri::State<'_, crate::commands::pty::PtyManager>,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
-    let timeout_ms = shutdown_timeout_ms(&state).await;
-    // WS9: PTY processes are pm entries, but their I/O sessions live in the
-    // PtyManager. Route PTY stops first (this kills via `pm.kill` AND drops the
-    // I/O reader/writer/buffer), then kill the remaining piped entries. PTY
-    // entries already removed by the first pass are no-ops in the second.
-    pty.kill_all(&pm).await;
-    pm.kill_all_with_timeout(timeout_ms).await;
-    app.exit(0);
     Ok(())
 }

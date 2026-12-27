@@ -1,92 +1,120 @@
-// Quitting while scripts are running.
+// Quitting while scripts are running: ask first, then give every script the configured time.
+//
+// macOS asks the app delegate (`applicationShouldTerminate:`) before ⌘Q, the menu, the Dock, a
+// log-out or `quit app` ends an app. Tauri leaves that method out, so none of them would ask;
+// `install` adds it to Tauri's delegate.
+//
+// The question is a native alert and not part of the page, because quitting must also work when
+// the page has crashed or the main window is gone.
 
-use crate::process::{ProcessManager, RuntimeStatus};
+use crate::commands::process::shutdown_timeout_ms;
+use crate::process::ProcessManager;
 use crate::state::AppState;
+use objc2::ffi::class_addMethod;
+use objc2::rc::Retained;
+use objc2::runtime::{AnyObject, Imp, Sel};
+use objc2::{msg_send, sel, MainThreadMarker, MainThreadOnly};
+use objc2_app_kit::{
+    NSAlert, NSAlertFirstButtonReturn, NSApplication, NSApplicationTerminateReply,
+};
+use objc2_foundation::NSString;
+use std::sync::{Arc, OnceLock};
+use tauri::{AppHandle, Manager};
 
-pub(crate) async fn stop_all_scripts(_state: &AppState, pm: &ProcessManager) {
-    // WS2: `list()` returns retained `Crashed` entries whose
-    // `pid` is already dead and may have been reused by the OS.
-    // Filter to `Running` before computing kill targets so the
-    // killpg loop and the descendant BFS below can never SIGKILL
-    // an unrelated live process group at shutdown. (This mirrors
-    // the `!exited_flag` guard in `kill_with_timeout` and the
-    // `Running`-only metrics filter in `list()`.)
-    let snaps: Vec<_> = pm
-        .list()
-        .into_iter()
-        .filter(|s| s.status == RuntimeStatus::Running)
-        .collect();
-    if !snaps.is_empty() {
-        log::info!(
-            "procman exiting — killing {} child process group(s)",
-            snaps.len()
-        );
+static APP: OnceLock<AppHandle> = OnceLock::new();
 
-        // Collect all descendant PIDs holding ports before
-        // killing groups. This catches detached processes
-        // (Gradle daemon, etc.) that escape killpg.
-        let all_pids: Vec<u32> = snaps.iter().map(|s| s.pid).collect();
-        let mut extra_pids: Vec<u32> = Vec::new();
-        // Sync lsof scan — acceptable at shutdown.
-        let output = std::process::Command::new("lsof")
-            .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcnT"])
-            .output();
-        if let Ok(out) = output {
-            let text = String::from_utf8_lossy(&out.stdout);
-            let ports = crate::commands::port::parse_lsof_for_api(&text);
-            // Collect descendant PIDs via ppid/pgid scan
-            if let Ok(ps_out) = std::process::Command::new("ps")
-                .args(["-ax", "-o", "pid=,ppid=,pgid="])
-                .output()
-            {
-                let ps_text = String::from_utf8_lossy(&ps_out.stdout);
-                let mut child_set: std::collections::HashSet<u32> =
-                    all_pids.iter().copied().collect();
-                // BFS: find all descendants of managed PIDs
-                let mut changed = true;
-                while changed {
-                    changed = false;
-                    for line in ps_text.lines() {
-                        let parts: Vec<&str> = line.split_whitespace().collect();
-                        if parts.len() < 3 {
-                            continue;
-                        }
-                        let pid: u32 = parts[0].parse().unwrap_or(0);
-                        let ppid: u32 = parts[1].parse().unwrap_or(0);
-                        let pgid: u32 = parts[2].parse().unwrap_or(0);
-                        if pid == 0 {
-                            continue;
-                        }
-                        if !child_set.contains(&pid)
-                            && (child_set.contains(&ppid) || child_set.contains(&pgid))
-                        {
-                            child_set.insert(pid);
-                            changed = true;
-                        }
-                    }
-                }
-                for p in &ports {
-                    if child_set.contains(&p.pid) && !all_pids.contains(&p.pid) {
-                        extra_pids.push(p.pid);
-                    }
-                }
-            }
-        }
-
-        // Kill process groups
-        for snap in &snaps {
-            unsafe {
-                libc::killpg(snap.pid as i32, libc::SIGKILL);
-            }
-        }
-        // Kill orphan descendants that escaped the group
-        for pid in &extra_pids {
-            unsafe {
-                if libc::kill(*pid as i32, 0) == 0 {
-                    log::info!("exit: killing orphan descendant pid {pid}");
-                    libc::kill(*pid as i32, libc::SIGKILL);
-                }
-            }
-        }
+/// Call once, from Tauri's `setup`.
+pub(crate) fn install(app: &AppHandle) {
+    let _ = APP.set(app.clone());
+    let delegate: Option<Retained<AnyObject>> =
+        ns_app().and_then(|ns_app| unsafe { msg_send![&ns_app, delegate] });
+    let added = delegate.is_some_and(|delegate| unsafe {
+        class_addMethod(
+            std::ptr::from_ref(delegate.class()).cast_mut(),
+            sel!(applicationShouldTerminate:),
+            std::mem::transmute::<ShouldTerminate, Imp>(should_terminate),
+            c"Q@:@".as_ptr(),
+        )
+        .as_bool()
+    });
+    if !added {
+        log::error!("quit: ⌘Q will stop running scripts without asking");
     }
+}
+
+/// Does what ⌘Q does.
+pub(crate) fn request() {
+    if let Some(ns_app) = ns_app() {
+        // Once the current event is over: the alert runs an event loop of its own, and the caller
+        // is still inside Tauri's.
+        let nothing: Option<&AnyObject> = None;
+        let () = unsafe {
+            msg_send![&ns_app, performSelector: sel!(terminate:), withObject: nothing, afterDelay: 0.0f64]
+        };
+    }
+}
+
+pub(crate) async fn stop_all_scripts(state: &AppState, pm: &ProcessManager) {
+    let timeout_ms = shutdown_timeout_ms(state).await;
+    pm.kill_all_with_timeout(timeout_ms).await;
+}
+
+type ShouldTerminate =
+    extern "C-unwind" fn(&AnyObject, Sel, &NSApplication) -> NSApplicationTerminateReply;
+
+extern "C-unwind" fn should_terminate(
+    _delegate: &AnyObject,
+    _cmd: Sel,
+    ns_app: &NSApplication,
+) -> NSApplicationTerminateReply {
+    let Some((app, pm)) = APP
+        .get()
+        .and_then(|app| Some((app, app.try_state::<ProcessManager>()?)))
+    else {
+        return NSApplicationTerminateReply::TerminateNow;
+    };
+    let running = pm.running_count();
+    if running == 0 {
+        return NSApplicationTerminateReply::TerminateNow;
+    }
+    if !confirm(ns_app, running) {
+        return NSApplicationTerminateReply::TerminateCancel;
+    }
+    // The window stays alive until the reply and shows the scripts stopping.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        stop_all_scripts(
+            &app.state::<Arc<AppState>>(),
+            &app.state::<ProcessManager>(),
+        )
+        .await;
+        let _ = app.run_on_main_thread(|| {
+            if let Some(ns_app) = self::ns_app() {
+                ns_app.replyToApplicationShouldTerminate(true);
+            }
+        });
+    });
+    NSApplicationTerminateReply::TerminateLater
+}
+
+fn confirm(ns_app: &NSApplication, running: usize) -> bool {
+    let (are, them) = match running {
+        1 => ("process is", "it"),
+        _ => ("processes are", "all of them"),
+    };
+    let alert = NSAlert::new(ns_app.mtm());
+    alert.setMessageText(&NSString::from_str("Quit procman?"));
+    alert.setInformativeText(&NSString::from_str(&format!(
+        "{running} {are} still running. Quitting will stop {them}."
+    )));
+    alert.addButtonWithTitle(&NSString::from_str("Quit & stop all"));
+    alert.addButtonWithTitle(&NSString::from_str("Cancel"));
+    // The Dock and a log-out ask apps to quit without bringing them to the front.
+    ns_app.activate();
+    alert.runModal() == NSAlertFirstButtonReturn
+}
+
+/// `None` off the main thread.
+fn ns_app() -> Option<Retained<NSApplication>> {
+    MainThreadMarker::new().map(NSApplication::sharedApplication)
 }
