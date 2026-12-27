@@ -232,7 +232,7 @@ impl Drop for SpawnGuard {
     }
 }
 
-/// The same for `ProcessManager::stops_in_flight`. A stop can also break off.
+/// The same for `ProcessManager::stops_in_flight`.
 struct StopGuard {
     stops: Arc<DashMap<String, u32>>,
     id: String,
@@ -748,7 +748,15 @@ impl ProcessManager {
         self.kill_with_timeout(id, KILL_GRACE_MS).await
     }
 
+    /// Runs to its end even if the caller is gone, such as a phone that has
+    /// lost its connection.
     pub async fn kill_with_timeout(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
+        let (pm, id) = (self.clone(), id.to_string());
+        let stop = tokio::spawn(async move { pm.stop(&id, timeout_ms).await });
+        stop.await.map_err(|e| format!("stop: {e}"))?
+    }
+
+    async fn stop(&self, id: &str, timeout_ms: u64) -> Result<(), String> {
         let timeout_ms = clamp_shutdown_timeout_ms(timeout_ms);
         *self.stops_in_flight.entry(id.to_string()).or_default() += 1;
         let _under_way = StopGuard {
@@ -820,9 +828,8 @@ impl ProcessManager {
             Vec::new()
         };
 
-        // Another stop can be under way, or have broken off. Do not repeat what it
-        // said: many programs take a second SIGTERM as "right now" and skip their
-        // clean-up.
+        // Another stop can be under way. Do not repeat what it said: many programs
+        // take a second SIGTERM as "right now" and skip their clean-up.
         let first_to_tell = |pid: u32| told.lock().unwrap().insert(pid);
 
         // SIGTERM the process group
