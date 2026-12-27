@@ -103,8 +103,10 @@ fn wait_for_change(events: &Receiver<notify::Result<Event>>, config_path: &Path)
     }
 }
 
+/// When the whole folder is swapped, macOS reports the folder and not the file.
 fn is_change(event: &Event, config_path: &Path) -> bool {
-    event.paths.iter().any(|p| p == config_path)
+    let is_ours = |path: &Path| path == config_path || Some(path) == config_path.parent();
+    event.paths.iter().any(|path| is_ours(path))
         && matches!(
             event.kind,
             EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
