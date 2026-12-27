@@ -3,7 +3,6 @@
 use crate::commands::port::{kill_port, list_ports};
 use crate::commands::pty::PtyManager;
 use crate::config_store::ConfigStore;
-use crate::events::UiEvents;
 use crate::free_orphaned_ports;
 use crate::origin::Origin;
 use crate::quit::stop_all_scripts;
@@ -19,7 +18,7 @@ use std::time::Duration;
 use tokio::task::JoinHandle;
 
 async fn start_in_terminal(lab: &Lab, state: &AppState, id: &str) -> Result<Terminal, String> {
-    let terminals = PtyManager::new(UiEvents::none());
+    let terminals = lab.terminals.clone();
     let started = terminals.start_script("lab".into(), id.into(), 80, 24, state, &lab.pm);
     let id = started.await?.id;
     Ok(Terminal { terminals, id })
@@ -34,10 +33,6 @@ struct Terminal {
 impl Terminal {
     fn type_in(&self, text: &str) {
         self.terminals.write(&self.id, text).unwrap();
-    }
-
-    async fn stop(&self, lab: &Lab) -> Result<(), String> {
-        self.terminals.kill(&self.id, true, &lab.pm).await
     }
 
     /// What the Restart button of the terminal view does.
@@ -802,35 +797,28 @@ async fn a_script_that_is_told_to_stop_is_not_offered_at_the_next_launch() {
     assert_eq!(group.map(|next| next.offered), [[""; 0]; 2]);
 }
 
-/// The terminal view has a Stop button of its own.
-#[tokio::test]
-async fn a_script_that_is_stopped_in_its_terminal_is_not_offered_at_the_next_launch() {
-    let lab = Lab::new();
-    let state = lab.state(lab.config(vec![lab.script("web", "sleep 30")]));
-    let terminal = start_in_terminal(&lab, &state, "web").await.unwrap();
-    let offered = async || lab.pm.runtime_store().snapshot().await.last_running;
-    assert_eq!(offered().await, ["web"]);
+/// The terminal view has a Stop and a Restart button of its own. Both let the script finish, and
+/// after a Restart it is still offered at the next launch.
+#[tokio::test(flavor = "multi_thread")]
+async fn only_the_stop_button_of_a_terminal_is_for_good() {
+    for (for_good, offered) in [(false, vec!["web"]), (true, vec![])] {
+        let lab = Lab::new();
+        let script = runs_until_stopped("web", "sleep 0.7 && touch cleaned-up");
+        let state = Arc::new(lab.state(lab.config(vec![lab.script("web", &script)])));
+        let terminal = start_in_terminal(&lab, &state, "web").await.unwrap();
+        assert!(wait_until(|| lab.has("web.ready")).await);
 
-    terminal.stop(&lab).await.unwrap();
+        let args = json!({ "id": terminal.id, "forGood": for_good });
+        call_from_page(&lab, &state, "kill_pty", args);
 
-    assert!(!lab.pm.is_live("web"));
-    assert_eq!(offered().await, [""; 0]);
+        assert!(!lab.pm.is_live("web"));
+        assert!(lab.has("cleaned-up"), "the script was cut off");
+        let next = lab.pm.runtime_store().snapshot().await.last_running;
+        assert_eq!(next, offered);
+    }
 }
 
-#[tokio::test]
-async fn a_script_that_is_stopped_in_its_terminal_gets_time_to_finish() {
-    let lab = Lab::new();
-    let script = runs_until_stopped("web", "sleep 0.7 && touch cleaned-up");
-    let state = lab.state(lab.config(vec![lab.script("web", &script)]));
-    let terminal = start_in_terminal(&lab, &state, "web").await.unwrap();
-    assert!(wait_until(|| lab.has("web.ready")).await);
-
-    terminal.stop(&lab).await.unwrap();
-
-    assert!(lab.has("cleaned-up"), "the script was cut off");
-}
-
-/// Its Restart button stops the script, too, but only to start it again.
+/// Restart then starts the script, which can fail.
 #[tokio::test]
 async fn a_script_whose_restart_in_its_terminal_fails_is_offered_at_the_next_launch() {
     let lab = Lab::new();
@@ -1404,9 +1392,8 @@ async fn a_crashed_script_that_needs_another_one_can_be_started_again() {
 async fn a_terminal_that_is_opened_twice_at_once_is_one_terminal() {
     let lab = Lab::new();
     let state = Arc::new(lab.state(lab.config(vec![lab.script("api", "sleep 30")])));
-    let terminals = PtyManager::new(UiEvents::none());
     let open = || {
-        let (terminals, state, pm) = (terminals.clone(), Arc::clone(&state), lab.pm.clone());
+        let (terminals, state, pm) = (lab.terminals.clone(), Arc::clone(&state), lab.pm.clone());
         tokio::spawn(async move {
             let opened = terminals.start_script("lab".into(), "api".into(), 80, 24, &state, &pm);
             opened.await.unwrap().id

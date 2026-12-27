@@ -62,6 +62,7 @@ impl Server {
 pub(crate) struct Lab {
     pub(crate) dir: tempfile::TempDir,
     pub(crate) pm: ProcessManager,
+    pub(crate) terminals: PtyManager,
     ui: UiEvents,
     /// Both are ended when the test is over, passed or not.
     servers: Mutex<Vec<u32>>,
@@ -78,6 +79,7 @@ impl Lab {
         Self {
             dir,
             pm: ProcessManager::new(ui.clone(), runtime),
+            terminals: PtyManager::new(UiEvents::none()),
             ui,
             servers: Mutex::new(Vec::new()),
             children: Mutex::new(Vec::new()),
@@ -286,7 +288,7 @@ pub(crate) fn call_from_page(
         .manage(Arc::clone(state))
         .manage(lab.pm.clone())
         .manage(Arc::clone(lab.pm.runtime_store()))
-        .manage(PtyManager::new(UiEvents::none()))
+        .manage(lab.terminals.clone())
         .invoke_handler(tauri::generate_handler![
             crate::commands::create_script,
             crate::commands::update_script,
@@ -297,7 +299,8 @@ pub(crate) fn call_from_page(
             crate::commands::kill_process,
             crate::commands::stop_script_graceful,
             crate::commands::dismiss_process,
-            crate::commands::stop_group
+            crate::commands::stop_group,
+            crate::commands::kill_pty
         ])
         .build(mock_context(noop_assets()))
         .unwrap();
@@ -541,12 +544,13 @@ fn stand_in_procman() {
         let lab = Lab::new();
         let script = lab.script(&id, &server_command(&report, &extra));
         let cwd = cwd.display().to_string();
-        let terminals = PtyManager::new(UiEvents::none());
         if std::env::var("STAND_IN_HOW").unwrap() == "terminal" {
             let mut config = lab.config(vec![script]);
             config.projects[0].path = cwd;
             let state = lab.state(config);
-            let start = terminals.start_script("lab".into(), id, 80, 24, &state, &lab.pm);
+            let start = lab
+                .terminals
+                .start_script("lab".into(), id, 80, 24, &state, &lab.pm);
             start.await.unwrap();
         } else {
             lab.pm.spawn(&script, Some(cwd)).await.unwrap();
