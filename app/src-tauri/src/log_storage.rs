@@ -37,7 +37,8 @@ const MAX_DB_BYTES: u64 = 100 * 1024 * 1024;
 /// on every single batch.
 const RETENTION_TRIM_FRACTION: f64 = 0.10;
 /// Pages that one merge step of the search index writes, so that a step locks
-/// the DB only for a moment (measured at 100 MB: about 1 ms, 35 ms at most).
+/// the DB only for a moment (measured at 100 MB: about 1 ms, the longest 35 ms, and 152 ms on a
+/// busy Mac).
 const MERGE_STEP_PAGES: i64 = 16;
 /// Force a flush at least this often even if the queue is small.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
