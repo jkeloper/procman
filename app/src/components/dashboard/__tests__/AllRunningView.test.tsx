@@ -7,10 +7,11 @@ import { describe, expect, it, vi, beforeEach } from 'vitest';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 // useTunnelLauncher calls api.tunnelStatus() on mount; useScriptActions.start
-// spawns. Stub the whole api so no real Tauri calls happen. The spawn spy is
-// hoisted so the (hoisted) vi.mock factory can reference it.
-const { spawnProcess } = vi.hoisted(() => ({
+// spawns. Stub the whole api so no real Tauri calls happen. The spies are
+// hoisted so the (hoisted) vi.mock factory can reference them.
+const { spawnProcess, killProcess } = vi.hoisted(() => ({
   spawnProcess: vi.fn().mockResolvedValue(undefined),
+  killProcess: vi.fn().mockResolvedValue(undefined),
 }));
 vi.mock('@/api/tauri', async () => {
   const actual = await vi.importActual<typeof import('@/api/tauri')>(
@@ -24,11 +25,13 @@ vi.mock('@/api/tauri', async () => {
       listPorts: vi.fn().mockResolvedValue([]),
       checkPortConflicts: vi.fn().mockResolvedValue([]),
       spawnProcess,
+      killProcess,
     },
   };
 });
 
 import { AllRunningView } from '../AllRunningView';
+import { ConfirmProvider } from '@/components/ConfirmDialog';
 import { RuntimeStatusContext, EMPTY_PROCESS_STATUS } from '@/context/runtimeStatus';
 import type { ProcessStatusState } from '@/context/runtimeStatus';
 import type { Project, RuntimeStatus } from '@/api/tauri';
@@ -75,9 +78,11 @@ async function renderWith(
     runtimeLoading: false,
   };
   const utils = render(
-    <RuntimeStatusContext.Provider value={value}>
-      <AllRunningView projects={projects} />
-    </RuntimeStatusContext.Provider>,
+    <ConfirmProvider>
+      <RuntimeStatusContext.Provider value={value}>
+        <AllRunningView projects={projects} />
+      </RuntimeStatusContext.Provider>
+    </ConfirmProvider>,
   );
   // Flush the useTunnelLauncher mount effect (api.tunnelStatus()).
   await act(async () => {
@@ -146,6 +151,19 @@ describe('AllRunningView', () => {
     });
     // s3 belongs to project "api".
     expect(spawnProcess).toHaveBeenCalledWith('api', 's3', false);
+  });
+
+  it.each([
+    ['Stop', ['s1']],
+    ['Cancel', []],
+  ])('asks before it stops a script; "%s" stops %j', async (answer, expected) => {
+    await renderWith({ s1: 'running' });
+    fireEvent.click(screen.getByRole('button', { name: 'Stop' }));
+    await act(async () => {
+      fireEvent.click(within(screen.getByRole('dialog')).getByRole('button', { name: answer }));
+    });
+
+    expect(killProcess.mock.calls.map(([id]) => id)).toEqual(expected);
   });
 
   // WS7 §2: ✕ (close-circle) is crashed-dismiss only — hidden on running rows.

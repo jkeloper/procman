@@ -1,13 +1,15 @@
-use crate::process::{command_line_for_script, ProcessManager};
+use crate::events::UiEvents;
+use crate::process::{command_line_for_script, script_env, ProcessManager, KILL_POLL_INTERVAL_MS};
 use crate::state::AppState;
+use crate::types::SHUTDOWN_TIMEOUT_MS_DEFAULT;
 use dashmap::DashMap;
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::io::{Read, Write};
+use std::sync::mpsc::{channel, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use uuid::Uuid;
 
 const PTY_BUFFER_LIMIT: usize = 2_000;
@@ -38,27 +40,27 @@ pub struct PtyExitEvent {
 }
 
 /// WS9: PtyManager is now an I/O front-end. It owns only the master PTY
-/// handle (resize), the writer (keystrokes), and the scrollback buffer
+/// handle (resize), the input (keystrokes), and the scrollback buffer
 /// (snapshot). Process lifecycle — kill, crash classification, metrics,
 /// session-restore — is owned by `ProcessManager` via `register_pty` /
 /// `notify_pty_exit`. No `ChildKiller` is held here: kill routes through
-/// `pm.kill(script_id)` so PTY and piped processes share the same
+/// `ProcessManager` so PTY and piped processes share the same
 /// killpg/grace/sweep sequence.
 struct PtySession {
     info: PtySessionInfo,
     master: Mutex<Box<dyn MasterPty + Send>>,
-    writer: Mutex<Box<dyn Write + Send>>,
+    input: Sender<String>,
     buffer: Mutex<VecDeque<String>>,
 }
 
 #[derive(Clone)]
 pub struct PtyManager {
     sessions: Arc<DashMap<String, Arc<PtySession>>>,
-    app: AppHandle,
+    app: UiEvents,
 }
 
 impl PtyManager {
-    pub fn new(app: AppHandle) -> Self {
+    pub fn new(app: UiEvents) -> Self {
         Self {
             sessions: Arc::new(DashMap::new()),
             app,
@@ -79,7 +81,7 @@ impl PtyManager {
             .map(|entry| entry.value().info.clone())
     }
 
-    fn snapshot(&self, id: &str) -> Vec<String> {
+    pub(crate) fn snapshot(&self, id: &str) -> Vec<String> {
         self.sessions
             .get(id)
             .map(|session| {
@@ -92,19 +94,15 @@ impl PtyManager {
             .unwrap_or_default()
     }
 
-    fn write(&self, id: &str, data: &str) -> Result<(), String> {
+    pub(crate) fn write(&self, id: &str, data: &str) -> Result<(), String> {
         let session = self
             .sessions
             .get(id)
             .ok_or_else(|| format!("pty session not found: {id}"))?;
-        let mut writer = session
-            .writer
-            .lock()
-            .map_err(|_| "pty writer lock poisoned".to_string())?;
-        writer
-            .write_all(data.as_bytes())
-            .map_err(|e| format!("pty write: {e}"))?;
-        writer.flush().map_err(|e| format!("pty flush: {e}"))
+        session
+            .input
+            .send(data.to_string())
+            .map_err(|_| "the terminal is closed".to_string())
     }
 
     fn resize(&self, id: &str, cols: u16, rows: u16) -> Result<(), String> {
@@ -123,28 +121,28 @@ impl PtyManager {
     }
 
     /// WS9: remove the I/O session and route the actual process kill through
-    /// `ProcessManager::kill`, so a PTY stop goes through the same
+    /// `ProcessManager`, so a PTY stop goes through the same
     /// killpg → grace → SIGKILL → orphan-sweep sequence as a piped stop. The
     /// I/O session (reader/writer/buffer) is dropped here; the pm entry is
     /// torn down by `kill` (and the wait-thread's `notify_pty_exit`). No-op
-    /// when the session is already gone.
-    async fn kill(&self, id: &str, pm: &ProcessManager) -> Result<(), String> {
+    /// when the session is already gone. `for_good`: not to start it again.
+    pub(crate) async fn kill(
+        &self,
+        id: &str,
+        for_good: bool,
+        pm: &ProcessManager,
+    ) -> Result<(), String> {
         let Some((_, session)) = self.sessions.remove(id) else {
             return Ok(());
         };
         let script_id = session.info.script_id.clone();
         // Drop our I/O handles before killing so the reader thread sees EOF.
         drop(session);
-        pm.kill(&script_id).await
-    }
-
-    /// WS9: stop every PTY by routing each through `ProcessManager::kill`
-    /// (uniform with piped). Mirrors `kill` for each live I/O session.
-    pub async fn kill_all(&self, pm: &ProcessManager) {
-        let ids: Vec<String> = self.sessions.iter().map(|e| e.key().clone()).collect();
-        for id in ids {
-            let _ = self.kill(&id, pm).await;
+        if !for_good {
+            return pm.kill(&script_id).await;
         }
+        pm.stop_for_good(&script_id, SHUTDOWN_TIMEOUT_MS_DEFAULT)
+            .await
     }
 
     /// WS9: drop a leftover I/O session for `script_id` without killing the
@@ -162,7 +160,7 @@ impl PtyManager {
         }
     }
 
-    async fn start_script(
+    pub(crate) async fn start_script(
         &self,
         project_id: String,
         script_id: String,
@@ -171,6 +169,8 @@ impl PtyManager {
         state: &AppState,
         pm: &ProcessManager,
     ) -> Result<PtySessionInfo, String> {
+        // Held until this returns.
+        let _claim = pm.claim_start(&script_id).await;
         if let Some(existing) = self.find_by_script(&script_id) {
             let _ = self.resize(&existing.id, cols, rows);
             return Ok(existing);
@@ -179,89 +179,81 @@ impl PtyManager {
         let (script, cwd) = crate::commands::process::find_script(state, &project_id, &script_id)
             .await
             .ok_or_else(|| format!("script not found: {project_id}/{script_id}"))?;
+        // portable-pty would run the command in the home folder instead.
+        let folder_is_there = || match std::path::Path::new(&cwd).is_dir() {
+            true => Ok(()),
+            false => Err(format!("project folder not found: {cwd}")),
+        };
+        folder_is_there()?;
+        // Before the new run starts: the one that is there may have the port that it needs.
+        pm.make_way(&script_id, None).await?;
+        folder_is_there()?;
         let command_line = command_line_for_script(&script, Some(&cwd));
         let pty_system = native_pty_system();
         let pair = pty_system
             .openpty(pty_size(cols, rows))
             .map_err(|e| format!("open pty: {e}"))?;
+        let mut reader = pair
+            .master
+            .try_clone_reader()
+            .map_err(|e| format!("pty reader: {e}"))?;
+        let mut writer = pair
+            .master
+            .take_writer()
+            .map_err(|e| format!("pty writer: {e}"))?;
 
         let mut cmd = CommandBuilder::new("/bin/zsh");
         cmd.args(["-l", "-c", &command_line]);
-        cmd.cwd(cwd);
-        cmd.env("FORCE_COLOR", "1");
-        cmd.env("CLICOLOR_FORCE", "1");
-        cmd.env("TERM", "xterm-256color");
+        cmd.cwd(&cwd);
+        for (name, value) in script_env(&script_id) {
+            cmd.env(name, value);
+        }
 
         let mut child = pair
             .slave
             .spawn_command(cmd)
             .map_err(|e| format!("pty spawn: {e}"))?;
-        let pid = child.process_id();
         drop(pair.slave);
+        let pid = child.process_id().ok_or("pty child has no pid")?;
 
         // WS9 zero-orphan guarantee: the OS process is alive the instant
-        // `spawn_command` returns, but it isn't owned by ProcessManager until
-        // `register_pty` succeeds, nor reachable for cleanup until the
-        // wait-thread is installed. So we hold an independent killer and SIGKILL
-        // the child on *every* error path between here and full tracking, and we
-        // run all fallible steps (pid / reader / writer / register) BEFORE the
-        // infallible session-insert + thread spawn. `register_pty` is therefore
-        // the last fallible step, so its failure leaves no pm entry to unwind —
-        // we just kill the freshly-spawned child.
-        let mut killer = child.clone_killer();
-        let Some(pid_u32) = pid else {
-            let _ = killer.kill();
-            return Err("pty child has no pid".into());
-        };
-        let mut reader = match pair.master.try_clone_reader() {
-            Ok(r) => r,
+        // `spawn_command` returns, but ProcessManager does not own it until
+        // `register_pty` succeeds. That is therefore the only fallible step
+        // after it, and ends the child if it fails.
+        let (generation, _killed, exited) = match pm.register_pty(&script.id, pid).await {
+            Ok(handles) => handles,
             Err(e) => {
-                let _ = killer.kill();
-                return Err(format!("pty reader: {e}"));
-            }
-        };
-        let writer = match pair.master.take_writer() {
-            Ok(w) => w,
-            Err(e) => {
-                let _ = killer.kill();
-                return Err(format!("pty writer: {e}"));
+                // Reap it, but do not wait for that here.
+                std::thread::spawn(move || child.wait());
+                return Err(e);
             }
         };
 
-        // `register_pty` is the double-run guard: if a live entry already owns
-        // this script (piped run or stale PTY) it returns Err, and we do a
-        // uniform kill+restart (one retry). Any failure here kills the
-        // freshly-spawned child so nothing escapes untracked.
-        let (generation, _killed, exited) = match pm.register_pty(&script.id, pid_u32).await {
-            Ok(handles) => handles,
-            Err(_) => {
-                if let Err(e) = pm.kill(&script.id).await {
-                    let _ = killer.kill();
-                    return Err(e);
-                }
-                match pm.register_pty(&script.id, pid_u32).await {
-                    Ok(handles) => handles,
-                    Err(e) => {
-                        let _ = killer.kill();
-                        return Err(e);
-                    }
+        // Writing blocks for as long as the program does not read its input. In a thread of its
+        // own that holds up nothing else, Stop and quitting least of all.
+        let (input, typed) = channel::<String>();
+        std::thread::spawn(move || {
+            for text in typed {
+                let written = writer.write_all(text.as_bytes());
+                if written.and_then(|()| writer.flush()).is_err() {
+                    break;
                 }
             }
-        };
+        });
 
         let id = Uuid::new_v4().to_string();
         let info = PtySessionInfo {
             id: id.clone(),
             project_id,
             script_id: script.id.clone(),
-            pid,
+            pid: Some(pid),
             command: script.command.clone(),
             started_at_ms: now_ms(),
         };
         let session = Arc::new(PtySession {
             info: info.clone(),
             master: Mutex::new(pair.master),
-            writer: Mutex::new(writer),
+            input,
             buffer: Mutex::new(VecDeque::new()),
         });
         self.sessions.insert(id.clone(), Arc::clone(&session));
@@ -312,6 +304,9 @@ impl PtyManager {
         let exited_for_wait = Arc::clone(&exited);
         std::thread::spawn(move || {
             let status = child.wait();
+            while pm_for_wait.is_finishing(&wait_script_id) {
+                std::thread::sleep(Duration::from_millis(KILL_POLL_INTERVAL_MS));
+            }
             // Mark exited SYNCHRONOUSLY, the instant the child is reaped, before
             // the async `notify_pty_exit` hop. `kill_with_timeout` gates its
             // `killpg` on this flag; setting it only inside the deferred async
@@ -406,10 +401,11 @@ pub async fn resize_pty(
 #[tauri::command]
 pub async fn kill_pty(
     id: String,
+    for_good: bool,
     pty: tauri::State<'_, PtyManager>,
     pm: tauri::State<'_, ProcessManager>,
 ) -> Result<(), String> {
-    pty.kill(&id, &pm).await
+    pty.kill(&id, for_good, &pm).await
 }
 
 #[tauri::command]
@@ -425,15 +421,6 @@ pub async fn pty_snapshot(
     pty: tauri::State<'_, PtyManager>,
 ) -> Result<Vec<String>, String> {
     Ok(pty.snapshot(&id))
-}
-
-#[tauri::command]
-pub async fn kill_all_pty_sessions(
-    pty: tauri::State<'_, PtyManager>,
-    pm: tauri::State<'_, ProcessManager>,
-) -> Result<(), String> {
-    pty.kill_all(&pm).await;
-    Ok(())
 }
 
 #[cfg(test)]

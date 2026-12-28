@@ -31,7 +31,7 @@ vi.mock('@/api/tauri', async () => {
 
 import { ScriptEditor, inferPortFromCommand } from '../ScriptEditor';
 import { ConfirmProvider } from '@/components/ConfirmDialog';
-import type { Script } from '@/api/tauri';
+import { api, type Script } from '@/api/tauri';
 
 function mkScript(overrides: Partial<Script>): Script {
   return {
@@ -48,16 +48,16 @@ function mkScript(overrides: Partial<Script>): Script {
   };
 }
 
-async function renderEditor(existing: Script | null) {
+async function renderEditor(existing: Script | null, onOpenChange = () => {}, onSaved = () => {}) {
   await act(async () => {
     render(
       <ConfirmProvider>
         <ScriptEditor
           open
-          onOpenChange={() => {}}
+          onOpenChange={onOpenChange}
           projectId="p1"
           existing={existing}
-          onSaved={() => {}}
+          onSaved={onSaved}
         />
       </ConfirmProvider>,
     );
@@ -117,6 +117,112 @@ describe('ScriptEditor progressive disclosure', () => {
 
     const toggle = screen.getByRole('button', { name: /Advanced/ });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
+  });
+});
+
+describe('ScriptEditor saving', () => {
+  const policy = { enabled: true, max_retries: 5, backoff_ms: 1000, jitter_ms: 500 };
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  async function save(button = 'Save changes') {
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: button }));
+    });
+  }
+
+  it('sends what was switched off or emptied', async () => {
+    await renderEditor(
+      mkScript({
+        env_file: '.env.local',
+        schedule: { enabled: true, cron: '0 2 * * *' },
+        auto_restart_policy: policy,
+      }),
+    );
+
+    fireEvent.change(screen.getByDisplayValue('.env.local'), { target: { value: '' } });
+    fireEvent.click(screen.getByLabelText('Schedule'));
+    fireEvent.click(screen.getByLabelText(/Advanced auto-restart policy/));
+    await save();
+
+    expect(api.updateScript).toHaveBeenCalledWith('p1', 's1', {
+      envFile: null,
+      // Its time stays for when it is switched on again.
+      schedule: { enabled: false, cron: '0 2 * * *' },
+      autoRestartPolicy: null,
+    });
+  });
+
+  it('sends every other field that was changed', async () => {
+    const port = { name: 'web', number: 3000, bind: '127.0.0.1', optional: false, note: null };
+    vi.mocked(api.listScripts).mockResolvedValueOnce([mkScript({ id: 'db', name: 'db' })]);
+    await renderEditor(mkScript({ ports: [port], auto_restart: true }));
+
+    fireEvent.change(screen.getByDisplayValue('pnpm dev'), { target: { value: 'pnpm start' } });
+    fireEvent.change(screen.getAllByDisplayValue('3000')[1], { target: { value: '4000' } });
+    fireEvent.click(screen.getByLabelText('auto-restart'));
+    fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'db' }));
+    await save();
+
+    expect(api.updateScript).toHaveBeenCalledWith('p1', 's1', {
+      command: 'pnpm start',
+      ports: [{ ...port, number: 4000 }],
+      autoRestart: false,
+      dependsOn: ['db'],
+    });
+  });
+
+  it('closes when it has saved, and says why when it could not', async () => {
+    const [onOpenChange, onSaved] = [vi.fn(), vi.fn()];
+    vi.mocked(api.updateScript).mockRejectedValueOnce('disk is full');
+    await renderEditor(mkScript({}), onOpenChange, onSaved);
+    fireEvent.change(screen.getByDisplayValue('dev'), { target: { value: 'web' } });
+
+    await save();
+    expect(screen.getByText('disk is full')).toBeInTheDocument();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(onSaved).not.toHaveBeenCalled();
+
+    await save();
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onSaved).toHaveBeenCalled();
+  });
+
+  // config.yaml may have been edited elsewhere while the list on screen stayed the same.
+  it.each([true, false])('does not send what was not touched here', async (scheduled) => {
+    await renderEditor(
+      mkScript({
+        ports: [{ name: 'web', number: 3000, bind: '127.0.0.1', optional: false, note: null }],
+        depends_on: ['db'],
+        env_file: '.env.local',
+        schedule: { cron: '0 2 * * *', enabled: scheduled },
+        auto_restart_policy: policy,
+      }),
+    );
+
+    fireEvent.change(screen.getByDisplayValue('dev'), { target: { value: 'web' } });
+    await save();
+
+    expect(api.updateScript).toHaveBeenCalledWith('p1', 's1', { name: 'web' });
+  });
+
+  // With a second call for the policy, a refused number left a half finished script behind.
+  it('creates a script with a restart policy in one go', async () => {
+    await renderEditor(null);
+    fireEvent.change(screen.getByPlaceholderText('Script name'), { target: { value: 'dev' } });
+    fireEvent.change(screen.getByPlaceholderText(/pnpm dev/), { target: { value: 'pnpm dev' } });
+    fireEvent.click(screen.getByRole('button', { name: /Advanced/ }));
+    fireEvent.click(screen.getByLabelText(/Advanced auto-restart policy/));
+
+    await save('Create script');
+
+    expect(api.createScript).toHaveBeenCalledWith(
+      'p1', 'dev', 'pnpm dev', false, null, [], [], null, policy,
+    );
+    expect(api.updateScript).not.toHaveBeenCalled();
   });
 });
 

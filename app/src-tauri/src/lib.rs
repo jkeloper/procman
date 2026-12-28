@@ -8,8 +8,7 @@
 //     the frontend can call. Missing entries = "command not found" errors.
 //   - `.setup(|app| …)` runs once at startup for initialization.
 
-// Tauri commands take many optional fields (create_script/update_script have
-// 9-10 to match the JS-side patch shape). Refactoring to a struct per command
+// Tauri commands take many fields (create_script has 10). Refactoring to a struct per command
 // is a deliberate S6+ task; until then, allow the clippy warning crate-wide.
 #![allow(clippy::too_many_arguments, clippy::type_complexity)]
 
@@ -18,19 +17,28 @@ mod cloudflared;
 mod commands;
 mod config_store;
 mod crash_log;
+mod events;
+#[cfg(test)]
+mod lifecycle_tests;
 mod log_buffer;
 mod log_storage;
+mod origin;
 mod process;
+mod quit;
 mod runtime_state;
 mod scheduler;
 mod server;
 mod state;
+#[cfg(test)]
+mod test_support;
 mod types;
 mod vscode_scanner;
 mod watcher;
 
 // Spike modules retained as reference for Sprint 2-3.
 
+use events::UiEvents;
+use origin::Origin;
 use process::ProcessManager;
 use runtime_state::RuntimeStore;
 use state::AppState;
@@ -65,7 +73,6 @@ pub fn run() {
     }
 
     let watch_state = Arc::clone(&app_state);
-    let watch_path = config_path.clone();
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_notification::init())
@@ -82,7 +89,8 @@ pub fn run() {
             // clear on user-stop / clean self-exit). The store is already
             // `manage`d above; this just hands a clone to the PM.
             let rs_for_pm = app.state::<Arc<RuntimeStore>>().inner().clone();
-            let pm = ProcessManager::new(app.handle().clone(), rs_for_pm);
+            let ui = UiEvents::new(app.handle().clone());
+            let pm = ProcessManager::new(ui.clone(), rs_for_pm);
             // Apply log capacity from settings (best-effort, non-blocking).
             if let Some(state) = app.try_state::<Arc<AppState>>() {
                 if let Ok(cfg) = state.config.try_lock() {
@@ -92,12 +100,10 @@ pub fn run() {
             // Phase B Worker L: emit runtime metrics every 5s so the
             // frontend can drop its per-hook listProcesses polling.
             pm.clone().start_metrics_broadcaster();
-            scheduler::start_scheduler(
-                app.state::<Arc<AppState>>().inner().clone(),
-                pm.clone(),
-            );
+            scheduler::start_scheduler(app.state::<Arc<AppState>>().inner().clone(), pm.clone());
             app.manage(pm);
-            app.manage(commands::pty::PtyManager::new(app.handle().clone()));
+            app.manage(commands::pty::PtyManager::new(ui));
+            quit::install(app.handle());
 
             // Remote server state (bearer token loaded from runtime_state).
             let rs = app.state::<Arc<RuntimeStore>>().inner().clone();
@@ -125,19 +131,29 @@ pub fn run() {
                 )?;
             }
             log::info!("procman started, config at {config_path:?}");
-            watcher::spawn_config_watcher(app.handle().clone(), watch_state, watch_path);
+            let changed_ui = UiEvents::new(app.handle().clone());
+            watcher::spawn_config_watcher(watch_state, move || {
+                if let Err(e) = changed_ui.emit("config-changed", ()) {
+                    log::warn!("emit config-changed failed: {e}");
+                }
+            });
 
             // Tunnel recovery: re-map running cloudflared processes to
             // scripts so the UI shows them without the user re-creating.
             {
-                let tunnel_state = app.state::<Arc<commands::tunnel::TunnelState>>().inner().clone();
+                let tunnel_state = app
+                    .state::<Arc<commands::tunnel::TunnelState>>()
+                    .inner()
+                    .clone();
                 let cfg_state = app.state::<Arc<AppState>>().inner().clone();
                 tauri::async_runtime::spawn(async move {
                     let running = match cloudflared::detect_running_cloudflared().await {
                         Ok(r) => r,
                         Err(_) => return,
                     };
-                    if running.is_empty() { return; }
+                    if running.is_empty() {
+                        return;
+                    }
                     let cfg = cfg_state.config.lock().await;
                     let mut script_ports: Vec<(String, u16)> = Vec::new();
                     for project in &cfg.projects {
@@ -148,24 +164,19 @@ pub fn run() {
                         }
                     }
                     drop(cfg);
-                    tunnel_state.recover_from_running(&running, &script_ports).await;
-                    log::info!("tunnel recovery: scanned {} cloudflared processes", running.len());
+                    tunnel_state
+                        .recover_from_running(&running, &script_ports)
+                        .await;
+                    log::info!(
+                        "tunnel recovery: scanned {} cloudflared processes",
+                        running.len()
+                    );
                 });
             }
 
-            // Orphan cleanup: if procman was force-killed last time,
-            // child processes may still hold ports. For each script
-            // that was running in the previous session, kill anything
-            // occupying its declared ports so the user can restart
-            // cleanly without manual port cleanup.
-            //
-            // H6: verify the holder is plausibly ours before killing.
-            // Matching rule (union, any of):
-            //   (1) holder's cwd == project.path OR starts with project.path + "/"
-            //   (2) holder's command-line contains a meaningful substring of
-            //       script.command (first whitespace-delimited token ≥3 chars).
-            // If neither matches we log a warning and skip — better to leave
-            // a conflict that surfaces in the UI than nuke an unrelated daemon.
+            // Orphan cleanup: if procman was force-killed last time, its
+            // scripts' processes may still hold ports. Free them so the user
+            // can restart cleanly without manual port cleanup.
             {
                 let rs = app.state::<Arc<RuntimeStore>>().inner().clone();
                 let cfg_state = app.state::<Arc<AppState>>().inner().clone();
@@ -174,48 +185,8 @@ pub fn run() {
                     if snap.last_running.is_empty() {
                         return;
                     }
-                    let cfg = cfg_state.config.lock().await;
-                    // (port, project_path, script_command)
-                    let mut ports_to_clean: Vec<(u16, String, String)> = Vec::new();
-                    for project in &cfg.projects {
-                        for script in &project.scripts {
-                            if snap.last_running.contains(&script.id) {
-                                // ports[] is the authoritative declared-port source.
-                                for spec in &script.ports {
-                                    ports_to_clean.push((
-                                        spec.number,
-                                        project.path.clone(),
-                                        script.command.clone(),
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    drop(cfg);
-                    for (port, project_path, script_command) in ports_to_clean {
-                        let holders: Vec<types::PortInfo> = match commands::port::list_ports().await {
-                            Ok(list) => list.into_iter().filter(|p| p.port == port).collect(),
-                            Err(_) => Vec::new(),
-                        };
-                        if holders.is_empty() {
-                            continue; // nothing to clean
-                        }
-                        let all_match = holders
-                            .iter()
-                            .all(|h| orphan_matches(h, &project_path, &script_command));
-                        if !all_match {
-                            for h in &holders {
-                                log::warn!(
-                                    "orphan cleanup: skipping :{} (pid {} cmd {:?}) — doesn't match project path {:?} or command {:?}",
-                                    port, h.pid, h.command, project_path, script_command
-                                );
-                            }
-                            continue;
-                        }
-                        if let Ok(()) = commands::port::kill_port(port).await {
-                            log::info!("orphan cleanup: freed port {port}");
-                        }
-                    }
+                    let cfg = cfg_state.config.lock().await.clone();
+                    free_orphaned_ports(&snap.last_running, &cfg).await;
                     // WS5: do NOT clear last_running here. Orphan *port*
                     // cleanup and the session-restore set are orthogonal, and
                     // since WS5 made last_running the authoritative restore
@@ -266,8 +237,6 @@ pub fn run() {
             commands::runtime_snapshot,
             commands::runtime_ports,
             commands::log_snapshot,
-            commands::clear_log,
-            commands::force_quit,
             // Ports
             commands::list_ports,
             commands::kill_port,
@@ -323,35 +292,19 @@ pub fn run() {
             commands::kill_pty,
             commands::list_pty_sessions,
             commands::pty_snapshot,
-            commands::kill_all_pty_sessions,
         ])
         .on_window_event(|window, event| {
-            use tauri::Emitter;
             match event {
                 tauri::WindowEvent::CloseRequested { api, .. } => {
                     if window.label() != "main" {
                         return;
                     }
+                    // Closing the main window ends the app (unless a log window is still open),
+                    // so ask as ⌘Q does.
                     if let Some(pm) = window.try_state::<ProcessManager>() {
-                        // WS9: PTY processes are now ProcessManager entries
-                        // (registered via `register_pty`), so `pm.list()`
-                        // already counts them. We must NOT add the PtyManager's
-                        // I/O-session count on top or running PTYs would be
-                        // double-counted in the confirm-quit prompt.
-                        //
-                        // WS2: `procs` also retains terminally-crashed entries
-                        // (so their post-mortem logs survive), and `list()`
-                        // returns them. Count only `Running` entries so a stale
-                        // crashed card never produces a spurious "N running —
-                        // confirm quit?" prompt that blocks a clean close.
-                        let count = pm
-                            .list()
-                            .iter()
-                            .filter(|s| s.status == process::RuntimeStatus::Running)
-                            .count();
-                        if count > 0 {
+                        if pm.running_count() > 0 || pm.is_stopping() {
                             api.prevent_close();
-                            let _ = window.emit("procman://confirm-quit", count);
+                            quit::request();
                         }
                     }
                 }
@@ -370,13 +323,6 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app_handle, event| {
-            // Kill every managed process when procman itself is
-            // shutting down — whether via ⌘Q, Dock quit, OS logout,
-            // or Activity Monitor TERM. Without this children get
-            // reparented to launchd and keep holding their ports.
-            // We do this on Exit (fires after ExitRequested is
-            // approved) so the quit guard still has a chance to
-            // interrupt via prevent_exit.
             if let tauri::RunEvent::Exit = event {
                 // Flush runtime state synchronously before quit so a last-moment
                 // `mark_running` (a script started/stopped within the 500ms
@@ -392,205 +338,51 @@ pub fn run() {
                         log::warn!("runtime state final flush on exit failed: {e}");
                     }
                 }
-                if let Some(pm) = app_handle.try_state::<ProcessManager>() {
-                    // WS2: `list()` returns retained `Crashed` entries whose
-                    // `pid` is already dead and may have been reused by the OS.
-                    // Filter to `Running` before computing kill targets so the
-                    // killpg loop and the descendant BFS below can never SIGKILL
-                    // an unrelated live process group at shutdown. (This mirrors
-                    // the `!exited_flag` guard in `kill_with_timeout` and the
-                    // `Running`-only metrics filter in `list()`.)
-                    let snaps: Vec<_> = pm
-                        .list()
-                        .into_iter()
-                        .filter(|s| s.status == process::RuntimeStatus::Running)
-                        .collect();
-                    if !snaps.is_empty() {
-                        log::info!("procman exiting — killing {} child process group(s)", snaps.len());
-
-                        // Collect all descendant PIDs holding ports before
-                        // killing groups. This catches detached processes
-                        // (Gradle daemon, etc.) that escape killpg.
-                        let all_pids: Vec<u32> = snaps.iter().map(|s| s.pid).collect();
-                        let mut extra_pids: Vec<u32> = Vec::new();
-                        // Sync lsof scan — acceptable at shutdown.
-                        let output = std::process::Command::new("lsof")
-                            .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcnT"])
-                            .output();
-                        if let Ok(out) = output {
-                            let text = String::from_utf8_lossy(&out.stdout);
-                            let ports = commands::port::parse_lsof_for_api(&text);
-                            // Collect descendant PIDs via ppid/pgid scan
-                            if let Ok(ps_out) = std::process::Command::new("ps")
-                                .args(["-ax", "-o", "pid=,ppid=,pgid="])
-                                .output()
-                            {
-                                let ps_text = String::from_utf8_lossy(&ps_out.stdout);
-                                let mut child_set: std::collections::HashSet<u32> = all_pids.iter().copied().collect();
-                                // BFS: find all descendants of managed PIDs
-                                let mut changed = true;
-                                while changed {
-                                    changed = false;
-                                    for line in ps_text.lines() {
-                                        let parts: Vec<&str> = line.split_whitespace().collect();
-                                        if parts.len() < 3 { continue; }
-                                        let pid: u32 = parts[0].parse().unwrap_or(0);
-                                        let ppid: u32 = parts[1].parse().unwrap_or(0);
-                                        let pgid: u32 = parts[2].parse().unwrap_or(0);
-                                        if pid == 0 { continue; }
-                                        if !child_set.contains(&pid) &&
-                                           (child_set.contains(&ppid) || child_set.contains(&pgid)) {
-                                            child_set.insert(pid);
-                                            changed = true;
-                                        }
-                                    }
-                                }
-                                for p in &ports {
-                                    if child_set.contains(&p.pid) && !all_pids.contains(&p.pid) {
-                                        extra_pids.push(p.pid);
-                                    }
-                                }
-                            }
-                        }
-
-                        // Kill process groups
-                        for snap in &snaps {
-                            unsafe {
-                                libc::killpg(snap.pid as i32, libc::SIGKILL);
-                            }
-                        }
-                        // Kill orphan descendants that escaped the group
-                        for pid in &extra_pids {
-                            unsafe {
-                                if libc::kill(*pid as i32, 0) == 0 {
-                                    log::info!("exit: killing orphan descendant pid {pid}");
-                                    libc::kill(*pid as i32, libc::SIGKILL);
-                                }
-                            }
-                        }
-                    }
+                if let (Some(state), Some(pm)) = (
+                    app_handle.try_state::<Arc<AppState>>(),
+                    app_handle.try_state::<ProcessManager>(),
+                ) {
+                    // Usually `quit` has stopped them already. This is for the ways out that
+                    // do not ask, such as the updater's relaunch.
+                    tauri::async_runtime::block_on(quit::stop_all_scripts(&state, &pm));
                 }
             }
         });
 }
 
-/// H6: decide whether `holder` of a port is plausibly a leftover of our
-/// previous procman run.
+/// Free the declared ports of the scripts that were running when procman last ended.
 ///
-/// Returns true iff ANY of the following hold:
-///   (1) holder's cwd equals `project_path`, or is a descendant path of it.
-///   (2) holder's command line contains the first meaningful (≥3 char)
-///       token of `script_command`.
-///
-/// False-positives here cost a user daemon; false-negatives leave a port
-/// conflict for the user to resolve manually. We bias strongly toward
-/// false-negatives — a skipped orphan surfaces as a visible conflict in
-/// the dashboard, which is a tolerable nudge compared to nuking someone's
-/// unrelated `redis-server` on :6379.
-fn orphan_matches(holder: &types::PortInfo, project_path: &str, script_command: &str) -> bool {
-    // (1) cwd match
-    if let Some(cwd) = commands::port::lsof_cwd(holder.pid) {
-        if path_matches_project(&cwd, project_path) {
-            return true;
+/// Only what a procman that is gone started for that very script is ended. A server the user
+/// started, one that another running procman manages, or a shared tool that works elsewhere stays:
+/// if it is in the way, starting the script outside a terminal reports a port conflict, and the
+/// user decides.
+async fn free_orphaned_ports(last_running: &[String], cfg: &types::AppConfig) {
+    for project in &cfg.projects {
+        let scripts = project.scripts.iter();
+        for script in scripts.filter(|s| last_running.contains(&s.id)) {
+            for spec in &script.ports {
+                free_orphaned_port(spec.number, script, project).await;
+            }
         }
     }
-    // (2) command-token match
-    if let Some(token) = first_meaningful_token(script_command) {
-        if holder.command.contains(&token) {
-            return true;
-        }
-    }
-    false
 }
 
-fn path_matches_project(cwd: &str, project_path: &str) -> bool {
-    if project_path.is_empty() {
-        return false;
-    }
-    if cwd == project_path {
-        return true;
-    }
-    // treat as prefix iff followed by separator — avoid /tmp/foo matching /tmp/foobar.
-    let with_sep = if project_path.ends_with('/') {
-        project_path.to_string()
-    } else {
-        format!("{project_path}/")
-    };
-    cwd.starts_with(&with_sep)
-}
-
-fn first_meaningful_token(cmd: &str) -> Option<String> {
-    cmd.split_whitespace()
-        .map(|t| t.trim_matches(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != '/'))
-        .find(|t| t.len() >= 3)
-        .map(|t| t.to_string())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::types::PortInfo;
-
-    fn holder(pid: u32, cmd: &str) -> PortInfo {
-        PortInfo {
-            port: 3000,
-            pid,
-            process_name: "test".into(),
-            command: cmd.into(),
-        }
-    }
-
-    #[test]
-    fn first_meaningful_token_skips_short() {
-        // single-char / 2-char tokens are too promiscuous ("go", "ls").
-        assert_eq!(first_meaningful_token("ls"), None);
-        assert_eq!(first_meaningful_token("go run main.go"), Some("run".into()));
-    }
-
-    #[test]
-    fn first_meaningful_token_picks_first_word() {
-        assert_eq!(
-            first_meaningful_token("pnpm dev --host"),
-            Some("pnpm".into())
-        );
-        assert_eq!(
-            first_meaningful_token("python -m uvicorn app:main"),
-            Some("python".into())
+async fn free_orphaned_port(number: u16, script: &types::Script, project: &types::Project) {
+    let ports = commands::port::scan_ports().unwrap_or_default();
+    let (left_behind, others): (Vec<_>, Vec<_>) =
+        ports.iter().filter(|p| p.port == number).partition(|p| {
+            Origin::of(p.pid).is_some_and(|o| o.script_id == script.id && o.is_left_behind())
+                && commands::port::works_in(p.pid, &project.path)
+        });
+    for p in others {
+        log::warn!(
+            "orphan cleanup: leaving :{number} to pid {} ({})",
+            p.pid,
+            p.process_name
         );
     }
-
-    #[test]
-    fn path_matches_exact_and_descendant() {
-        assert!(path_matches_project("/Users/x/proj", "/Users/x/proj"));
-        assert!(path_matches_project("/Users/x/proj/sub", "/Users/x/proj"));
-        // adjacent prefix must NOT match.
-        assert!(!path_matches_project("/Users/x/project2", "/Users/x/proj"));
-        // empty project path is a no-match.
-        assert!(!path_matches_project("/anywhere", ""));
-    }
-
-    #[test]
-    fn orphan_matches_by_command_token() {
-        let h = holder(1234, "pnpm dev --host 0.0.0.0");
-        // cwd lookup will fail for pid 1234 (not running) — so this is a
-        // pure command-token match test.
-        assert!(orphan_matches(&h, "/nowhere", "pnpm dev"));
-    }
-
-    #[test]
-    fn orphan_does_not_match_unrelated() {
-        let h = holder(1234, "redis-server *:6379");
-        assert!(!orphan_matches(&h, "/nowhere", "pnpm dev"));
-    }
-
-    #[test]
-    fn orphan_matches_is_permissive_on_shared_token() {
-        // If the first token is common (e.g. "node") it'll match lots of
-        // things. We accept that — user's other node daemons are rare
-        // compared to procman's own children, and the alternative (too
-        // strict) defeats the cleanup's purpose. This test documents the
-        // current bias.
-        let h = holder(1234, "node /other/app/server.js");
-        assert!(orphan_matches(&h, "/nowhere", "node server.js"));
+    if !left_behind.is_empty() {
+        commands::port::terminate(&left_behind).await;
+        log::info!("orphan cleanup: freed port {number}");
     }
 }

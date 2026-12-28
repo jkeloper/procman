@@ -67,6 +67,35 @@ describe('api wrapper (mocked invoke)', () => {
     expect(out.ports).toEqual([]);
   });
 
+  it('createScript sends everything that was entered', async () => {
+    invokeMock.mockResolvedValueOnce({ id: 's1', name: 'dev', command: 'pnpm dev' });
+    const port = { name: 'web', number: 3000, bind: '127.0.0.1', optional: false, note: null };
+    const schedule = { enabled: true, cron: '0 9 * * *' };
+    const policy = { enabled: true, max_retries: 3, backoff_ms: 1000, jitter_ms: 0 };
+    await api.createScript('p1', 'dev', 'pnpm dev', true, '.env', [port], ['db'], schedule, policy);
+    expect(invokeMock).toHaveBeenCalledWith('create_script', {
+      projectId: 'p1',
+      name: 'dev',
+      command: 'pnpm dev',
+      autoRestart: true,
+      envFile: '.env',
+      ports: [port],
+      dependsOn: ['db'],
+      schedule,
+      autoRestartPolicy: policy,
+    });
+  });
+
+  it('updateScript sends null for what was cleared and nothing for what was not touched', async () => {
+    invokeMock.mockResolvedValueOnce({ id: 's1', name: 'dev', command: 'pnpm dev' });
+    await api.updateScript('p1', 's1', { envFile: null, schedule: null });
+    expect(invokeMock).toHaveBeenCalledWith('update_script', {
+      projectId: 'p1',
+      id: 's1',
+      patch: { envFile: null, schedule: null },
+    });
+  });
+
   it('spawnProcess returns the raw number without schema validation', async () => {
     invokeMock.mockResolvedValueOnce(42);
     const pid = await api.spawnProcess('p1', 's1');

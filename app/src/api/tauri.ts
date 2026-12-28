@@ -100,6 +100,7 @@ export const api = {
     ports?: PortSpec[],
     dependsOn?: string[],
     schedule?: ScheduleSpec | null,
+    autoRestartPolicy?: AutoRestartPolicy | null,
   ) =>
     call(
       'create_script',
@@ -112,6 +113,7 @@ export const api = {
         ports: ports ?? [],
         dependsOn: dependsOn ?? [],
         schedule: schedule ?? null,
+        autoRestartPolicy: autoRestartPolicy ?? null,
       },
       ScriptSchema,
     ),
@@ -128,7 +130,7 @@ export const api = {
       dependsOn?: string[];
       schedule?: ScheduleSpec | null;
     },
-  ) => call('update_script', { projectId, id, ...patch }, ScriptSchema),
+  ) => call('update_script', { projectId, id, patch }, ScriptSchema),
   deleteScript: (projectId: string, id: string) =>
     call('delete_script', { projectId, id }, z.void()),
   reorderScripts: (projectId: string, ids: string[]) =>
@@ -157,8 +159,6 @@ export const api = {
     call('runtime_ports', {}, RuntimePortsSnapshotSchema),
   logSnapshot: (scriptId: string, limit?: number) =>
     call('log_snapshot', { scriptId, limit: limit ?? null }, z.array(LogLineSchema)),
-  clearLog: (scriptId: string) => callRaw<null>('clear_log', { scriptId }),
-  forceQuit: () => callRaw<null>('force_quit', {}),
 
   // Persistent log search (Worker K). `query` is FTS5 MATCH syntax; empty
   // string returns the most-recent N rows respecting the optional filters.
@@ -191,10 +191,10 @@ export const api = {
   writePty: (id: string, data: string) => callRaw<null>('write_pty', { id, data }),
   resizePty: (id: string, cols: number, rows: number) =>
     callRaw<null>('resize_pty', { id, cols, rows }),
-  killPty: (id: string) => callRaw<null>('kill_pty', { id }),
+  /** `forGood`: the user wants it stopped, so it is not offered at the next launch either. */
+  killPty: (id: string, forGood: boolean) => callRaw<null>('kill_pty', { id, forGood }),
   listPtySessions: () => call('list_pty_sessions', {}, z.array(PtySessionSchema)),
   ptySnapshot: (id: string) => call('pty_snapshot', { id }, z.array(z.string())),
-  killAllPtySessions: () => callRaw<null>('kill_all_pty_sessions', {}),
 
   // Groups
   listGroups: () => callRaw('list_groups', {}),

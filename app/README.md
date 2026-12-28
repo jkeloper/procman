@@ -15,7 +15,7 @@ pnpm tauri dev              # Vite + Tauri window (port 1420, <1s HMR)
 ```
 
 ## Build & install
-`scripts/install.sh` does a release build, copies the bundle to `/Applications/procman.app`, clears quarantine, and launches the app — all in one shot:
+`scripts/install.sh` does a release build, copies the bundle to `/Applications/procman.app`, clears quarantine, and launches the app — all in one shot. An installed procman that is running scripts asks before it quits; if you refuse, nothing is installed. 0.3.0 and older kill the scripts without asking, so stop them yourself first:
 
 ```bash
 ./scripts/install.sh                  # default (release)
@@ -69,6 +69,8 @@ app/
         ├── types.rs                  # domain types (serde)
         ├── config_store.rs           # atomic YAML read/write
         ├── process.rs                # ProcessManager (spawn/kill/restart)
+        ├── origin.rs                 # tells which script started a process
+        ├── quit.rs                   # asks before quitting, then stops the scripts
         ├── log_buffer.rs             # 5000-line ring buffer + search
         ├── watcher.rs                # config.yaml FS watcher
         ├── state.rs                  # AppState
@@ -105,7 +107,7 @@ pnpm tauri dev              # Vite + Tauri 창 (port 1420, <1초 HMR)
 ```
 
 ## 빌드 & 설치
-`scripts/install.sh`가 release 빌드 + `/Applications/procman.app` 설치 + quarantine 해제 + 실행까지 원클릭:
+`scripts/install.sh`가 release 빌드 + `/Applications/procman.app` 설치 + quarantine 해제 + 실행까지 원클릭. 설치된 procman이 스크립트를 실행 중이면 종료 전에 먼저 묻고, 거절하면 설치하지 않음. 0.3.0 이하는 묻지 않고 스크립트를 강제 종료하므로 먼저 직접 중지할 것:
 
 ```bash
 ./scripts/install.sh                  # 기본 (release)
@@ -158,6 +160,8 @@ app/
         ├── types.rs                  # 도메인 타입 (serde)
         ├── config_store.rs           # atomic YAML read/write
         ├── process.rs                # ProcessManager (spawn/kill/restart)
+        ├── origin.rs                 # 어떤 스크립트가 띄운 프로세스인지 판별
+        ├── quit.rs                   # 종료 전에 묻고, 스크립트를 정지
         ├── log_buffer.rs             # 5000-line ring buffer + search
         ├── watcher.rs                # config.yaml FS watcher
         ├── state.rs                  # AppState

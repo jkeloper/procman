@@ -117,10 +117,7 @@ export function AllRunningView({ projects, onSelectProject }: Props) {
       destructive: true,
     });
     if (!ok) return;
-    await withBusy(s.id, async () => {
-      await api.clearLog(s.id);
-      await api.killProcess(s.id);
-    });
+    await withBusy(s.id, () => api.killProcess(s.id));
   }
 
   function handleRestart(s: Script) {

@@ -8,11 +8,13 @@
 //   - `kill` goes through `libc::kill(pid, sig)` — we hand-roll it to avoid
 //     pulling the nix crate just for two signal constants.
 
+use crate::origin::{folder_of, Origin, ProcessIdentity};
 use crate::process::ProcessManager;
 use crate::state::AppState;
 use crate::types::{PortInfo, PortSpec};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -32,12 +34,12 @@ fn cache_cell() -> &'static StdMutex<Option<(Instant, Vec<PortInfo>)>> {
 }
 
 // WS3: cache the per-runtime ownership snapshot (the `ps` process-tree scan
-// plus the two cwd lsof calls) so a burst of read-path status/list queries
-// (Dashboard polls N scripts every 3-5s) builds it at most once per TTL
-// instead of once per script. Same 500ms window as the listening-ports
-// cache: a freshly-bound port still surfaces within one poll cycle, but the
-// O(N) fan-out of `ps`+`lsof` collapses to a single build. We store an Arc
-// so the read path clones a pointer, not the whole HashMap.
+// plus a look at where each listening process comes from) so a burst of
+// read-path status/list queries (Dashboard polls N scripts every 3-5s) builds
+// it at most once per TTL instead of once per script. Same 500ms window as the
+// listening-ports cache: a freshly-bound port still surfaces within one poll
+// cycle, but the O(N) fan-out collapses to a single build. We store an Arc so
+// the read path clones a pointer, not the whole HashMap.
 const OWNERSHIP_TTL: Duration = Duration::from_millis(500);
 
 static OWNERSHIP_CACHE: std::sync::OnceLock<StdMutex<Option<(Instant, Arc<PortOwnershipCache>)>>> =
@@ -60,10 +62,12 @@ pub(crate) struct PortOwnershipCache {
 }
 
 impl PortOwnershipCache {
-    /// Build a per-runtime-scan ownership cache with one process-tree scan
-    /// and batched cwd lookups. This replaces N calls to
-    /// `list_ports_for_script_pid` when the runtime snapshot/delta needs to
-    /// classify every listening port.
+    /// Work out which script, if any, each listening process belongs to. Stopping a script ends
+    /// what it owns here, so a process counts only with proof: it is in the script's process tree
+    /// or group, or it is a daemon that left the tree but works in the same folder as the script's
+    /// shell and carries the script's [`Origin`].
+    ///
+    /// One process-tree scan serves all roots.
     pub(crate) fn build(ports: &[PortInfo], roots: &[PortOwnerRoot]) -> Self {
         let mut pid_owner = HashMap::new();
         if ports.is_empty() || roots.is_empty() {
@@ -88,24 +92,30 @@ impl PortOwnershipCache {
             }
         }
 
-        // Cwd matching catches detached daemons. Batch both sides so the
-        // runtime snapshot pays at most two lsof calls for cwd ownership.
-        let root_pids = unique_pids(roots.iter().map(|root| root.root_pid));
-        let listening_pids = unique_pids(ports.iter().map(|port| port.pid));
-        let root_cwds = lsof_cwds(&root_pids);
-        if !root_cwds.is_empty() {
-            let listening_cwds = lsof_cwds(&listening_pids);
-            for root in roots {
-                let Some(root_cwd) = root_cwds.get(&root.root_pid) else {
-                    continue;
-                };
-                for (pid, cwd) in &listening_cwds {
-                    if cwd == root_cwd {
-                        pid_owner
-                            .entry(*pid)
-                            .or_insert_with(|| (root.project_id.clone(), root.script_id.clone()));
-                    }
-                }
+        let listening: HashSet<u32> = ports.iter().map(|port| port.pid).collect();
+        for &pid in &listening {
+            if pid_owner.contains_key(&pid) {
+                continue;
+            }
+            let Some(origin) = Origin::of(pid).filter(is_ours) else {
+                continue;
+            };
+            let Some(root) = roots.iter().find(|r| r.script_id == origin.script_id) else {
+                continue;
+            };
+            // A daemon that moved elsewhere is more likely a shared tool the script woke up than
+            // its own server, so it stays.
+            let folder = folder_of(pid);
+            if folder.is_none() || folder != folder_of(root.root_pid) {
+                continue;
+            }
+            // A Gradle daemon also runs the other scripts of its project and what the user starts
+            // by hand, in turn.
+            let runs_for_somebody_else = collect_owned_pids(pid, &pid_pgid, &children)
+                .into_iter()
+                .any(|below| is_somebody_elses(below, &origin.script_id, &listening));
+            if !runs_for_somebody_else {
+                pid_owner.insert(pid, (root.project_id.clone(), root.script_id.clone()));
             }
         }
 
@@ -134,8 +144,8 @@ pub(crate) async fn build_port_ownership_cache(
         .into_iter()
         // WS2 hardening: only Running processes are valid ownership roots.
         // A retained Crashed entry holds a dead pid the OS may have reused;
-        // using it as a root could mis-attribute an unrelated process tree
-        // (and its cwd-matched listeners) to the crashed script.
+        // using it as a root could mis-attribute an unrelated process tree to
+        // the crashed script.
         .filter(|process| process.status == crate::process::RuntimeStatus::Running)
         .filter_map(|process| {
             let project_id = script_projects.get(&process.id)?;
@@ -157,8 +167,8 @@ pub(crate) async fn build_port_ownership_cache(
 /// Conflict checks DO NOT use this (they run right before a spawn and must
 /// be fresh); they keep calling `build_port_ownership_cache` directly.
 ///
-/// `ports` only matters on a cache miss (it feeds the cwd-matching pass). On
-/// a hit we return the cached snapshot regardless, which is correct because
+/// `ports` only matters on a cache miss (it says which processes to look at).
+/// On a hit we return the cached snapshot regardless, which is correct because
 /// the cached snapshot was itself built from the same TTL-fresh listening
 /// list.
 pub(crate) async fn build_port_ownership_cache_cached(
@@ -182,7 +192,8 @@ pub(crate) async fn build_port_ownership_cache_cached(
     fresh
 }
 
-pub(crate) async fn blocking_conflicts_for_script(
+/// Who else has the ports that a script declares, once its own daemons have given them back.
+pub(crate) async fn conflicts_for_script(
     script_id: &str,
     specs: &[PortSpec],
     state: &AppState,
@@ -191,14 +202,23 @@ pub(crate) async fn blocking_conflicts_for_script(
     if specs.is_empty() {
         return Ok(Vec::new());
     }
-    let listening = list_ports().await?;
+    pm.stops_are_over(script_id).await;
+    let listening = scan_ports()?;
     let ownership = build_port_ownership_cache(state, pm, &listening).await;
-    Ok(
-        build_conflicts_with_ownership(script_id, specs, &listening, &ownership)
-            .into_iter()
-            .filter(|conflict| conflict.severity == ConflictSeverity::Blocking)
-            .collect(),
-    )
+    Ok(build_conflicts_with_ownership(
+        script_id, specs, &listening, &ownership,
+    ))
+}
+
+pub(crate) async fn blocking_conflicts_for_script(
+    script_id: &str,
+    specs: &[PortSpec],
+    state: &AppState,
+    pm: &ProcessManager,
+) -> Result<Vec<PortConflict>, String> {
+    let mut conflicts = conflicts_for_script(script_id, specs, state, pm).await?;
+    conflicts.retain(|conflict| conflict.severity == ConflictSeverity::Blocking);
+    Ok(conflicts)
 }
 
 pub(crate) fn describe_port_conflict(conflict: &PortConflict) -> String {
@@ -245,27 +265,23 @@ pub async fn list_ports() -> Result<Vec<PortInfo>, String> {
             }
         }
     }
+    let ports = scan_ports()?;
+    if let Ok(mut g) = cache_cell().lock() {
+        *g = Some((Instant::now(), ports.clone()));
+    }
+    Ok(ports)
+}
+
+/// What listens right now. To decide what to end or whether a port is free, the cached list is not
+/// good enough: it misses a server that has only just started, and shows one that has just ended.
+pub(crate) fn scan_ports() -> Result<Vec<PortInfo>, String> {
     // -F field output: p<pid>, c<command>, n<host:port>, T<state>
     let output = Command::new("lsof")
         .args(["-nP", "-iTCP", "-sTCP:LISTEN", "-F", "pcnT"])
         .output()
         .map_err(|e| format!("lsof spawn: {e}"))?;
-
-    if !output.status.success() {
-        // lsof returns 1 when no results — treat empty stdout as empty list
-        if output.stdout.is_empty() {
-            if let Ok(mut g) = cache_cell().lock() {
-                *g = Some((Instant::now(), Vec::new()));
-            }
-            return Ok(vec![]);
-        }
-    }
-    let text = String::from_utf8_lossy(&output.stdout);
-    let parsed = parse_lsof(&text);
-    if let Ok(mut g) = cache_cell().lock() {
-        *g = Some((Instant::now(), parsed.clone()));
-    }
-    Ok(parsed)
+    // lsof exits with 1 when nothing listens; the list is empty then.
+    Ok(parse_lsof(&String::from_utf8_lossy(&output.stdout)))
 }
 
 /// Dedupe: same (pid, port) pair can appear multiple times (IPv4 + IPv6).
@@ -339,29 +355,29 @@ fn parse_lsof(text: &str) -> Vec<PortInfo> {
 
 #[tauri::command]
 pub async fn kill_port(port: u16) -> Result<(), String> {
-    let ports = list_ports().await?;
-    let targets: Vec<u32> = ports
-        .iter()
-        .filter(|p| p.port == port)
-        .map(|p| p.pid)
-        .collect();
-    if targets.is_empty() {
+    let ports = scan_ports()?;
+    let holders: Vec<&PortInfo> = ports.iter().filter(|p| p.port == port).collect();
+    if holders.is_empty() {
         return Err(format!("no process listening on :{port}"));
     }
-    for &pid in &targets {
-        unsafe {
-            libc::kill(pid as i32, libc::SIGTERM);
-        }
+    terminate(&holders).await;
+    Ok(())
+}
+
+/// SIGTERM, then SIGKILL for the same processes if they are still there. Never re-scan a port in
+/// between: a different process may have bound to it in the meantime.
+pub(crate) async fn terminate(holders: &[&PortInfo]) {
+    let targets: Vec<ProcessIdentity> = holders
+        .iter()
+        .filter_map(|holder| ProcessIdentity::of(holder.pid))
+        .collect();
+    for target in &targets {
+        target.signal(libc::SIGTERM);
     }
     tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
-    // SIGKILL only the ORIGINAL targets — never re-scan the port,
-    // because a different process may have bound to it in the meantime.
-    for &pid in &targets {
-        unsafe {
-            libc::kill(pid as i32, libc::SIGKILL); // no-op if already exited
-        }
+    for target in targets {
+        target.signal(libc::SIGKILL);
     }
-    Ok(())
 }
 
 /// Given a list of root pids (the wrapper shells procman spawned),
@@ -397,61 +413,31 @@ pub async fn list_descendant_pids(root_pids: Vec<u32>) -> Result<Vec<u32>, Strin
     Ok(result)
 }
 
-/// Find all listening ports owned by descendants of `root_pid`.
-///
-/// Three membership tests are unioned because individual tools break
-/// each one in different ways:
-///
-/// 1. **pgid match** — procman spawns scripts with `process_group(0)`, so
-///    the wrapper PID is the pgid leader. Most direct children inherit
-///    the pgid. Catches normal `node`/`python`/`go run` cases.
-/// 2. **ppid descent** — wrappers like `concurrently`, `nodemon`, or any
-///    helper that calls `setsid()` will start their server in a fresh
-///    process group, defeating the pgid test. Walking the parent→child
-///    tree from `root_pid` catches those.
-/// 3. **cwd match** — daemon-style runners (Gradle, Maven daemon, sbt,
-///    bazel) spawn the actual server JVM under launchd, completely
-///    detached from procman's tree AND group. They still share the
-///    project's working directory though. We resolve `root_pid`'s cwd
-///    via `lsof` and tag any listening process whose cwd points at the
-///    same directory.
+/// Listening ports of the script whose shell procman started as `root_pid`.
 #[tauri::command]
-pub async fn list_ports_for_script_pid(root_pid: u32) -> Result<Vec<PortInfo>, String> {
-    let ports = list_ports().await?;
-    if ports.is_empty() {
-        return Ok(vec![]);
+pub async fn list_ports_for_script_pid(
+    root_pid: u32,
+    pm: tauri::State<'_, ProcessManager>,
+) -> Result<Vec<PortInfo>, String> {
+    match pm.script_id_by_pid(root_pid) {
+        Some(script_id) => ports_of_script(root_pid, &script_id).await,
+        None => Ok(Vec::new()),
     }
+}
 
-    // Single ps call yields pid, ppid, pgid for everything.
-    let ps_out = Command::new("ps")
-        .args(["-ax", "-o", "pid=,ppid=,pgid="])
-        .output()
-        .map_err(|e| format!("ps: {e}"))?;
-    let text = String::from_utf8_lossy(&ps_out.stdout);
-
-    let (pid_pgid, children) = process_ownership_maps(&text);
-    let mut owned = collect_owned_pids(root_pid, &pid_pgid, &children);
-
-    // Resolve root_pid's cwd via lsof. If we get one, also include any
-    // listening process whose cwd points at the same directory — this
-    // is how we follow Gradle/Maven daemon JVMs that get reparented to
-    // launchd. `-a` AND-combines `-p`/`-d` so we only get the cwd row.
-    if let Some(root_cwd) = lsof_cwd(root_pid) {
-        let listening_pids: Vec<u32> = ports.iter().map(|p| p.pid).collect();
-        let cwds = lsof_cwds(&listening_pids);
-        for (pid, cwd) in cwds {
-            if cwd == root_cwd {
-                owned.insert(pid);
-            }
-        }
-    }
-
-    let mut matched: Vec<PortInfo> = ports
-        .into_iter()
-        .filter(|p| owned.contains(&p.pid))
-        .collect();
-    matched.sort_by_key(|p| p.port);
-    Ok(matched)
+pub(crate) async fn ports_of_script(
+    root_pid: u32,
+    script_id: &str,
+) -> Result<Vec<PortInfo>, String> {
+    let mut ports = scan_ports()?;
+    let root = PortOwnerRoot {
+        root_pid,
+        project_id: String::new(),
+        script_id: script_id.to_string(),
+    };
+    let ownership = PortOwnershipCache::build(&ports, &[root]);
+    ports.retain(|port| ownership.owned_by_script(port.pid, script_id));
+    Ok(ports)
 }
 
 fn process_ownership_maps(text: &str) -> (HashMap<u32, u32>, HashMap<u32, Vec<u32>>) {
@@ -468,6 +454,20 @@ fn process_ownership_maps(text: &str) -> (HashMap<u32, u32>, HashMap<u32, Vec<u3
         }
     }
     (pid_pgid, children)
+}
+
+fn is_ours(origin: &Origin) -> bool {
+    origin.is_this_procman() || origin.is_left_behind()
+}
+
+/// Whether another script or the user started what runs below a script's daemon.
+fn is_somebody_elses(pid: u32, script_id: &str, listening: &HashSet<u32>) -> bool {
+    match Origin::of(pid) {
+        Some(origin) => origin.script_id != script_id || !is_ours(&origin),
+        // A server's own helpers often have no proof either, nor has a worker that has ended since
+        // the ports were looked up.
+        None => listening.contains(&pid) && ProcessIdentity::of(pid).is_some(),
+    }
 }
 
 fn collect_owned_pids(
@@ -499,70 +499,13 @@ fn collect_owned_pids(
     owned
 }
 
-fn unique_pids<I>(pids: I) -> Vec<u32>
-where
-    I: IntoIterator<Item = u32>,
-{
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for pid in pids {
-        if seen.insert(pid) {
-            out.push(pid);
-        }
-    }
-    out
-}
-
-/// Return the current working directory of `pid`, or None if lsof fails.
-pub(crate) fn lsof_cwd(pid: u32) -> Option<String> {
-    let out = Command::new("lsof")
-        .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-F", "n"])
-        .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix('n') {
-            if !rest.is_empty() {
-                return Some(rest.to_string());
-            }
-        }
-    }
-    None
-}
-
-/// Batch-resolve cwd for many pids in a single lsof call.
-fn lsof_cwds(pids: &[u32]) -> HashMap<u32, String> {
-    let mut out_map = HashMap::new();
-    if pids.is_empty() {
-        return out_map;
-    }
-    // lsof -p accepts comma-separated pids.
-    let pid_list = pids
-        .iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(",");
-    let out = match Command::new("lsof")
-        .args(["-a", "-p", &pid_list, "-d", "cwd", "-F", "pn"])
-        .output()
-    {
-        Ok(o) => o,
-        Err(_) => return out_map,
+/// Whether a process works in `folder` or below it.
+pub(crate) fn works_in(pid: u32, folder: &str) -> bool {
+    // macOS reports resolved folders.
+    let Ok(folder) = Path::new(folder).canonicalize() else {
+        return false;
     };
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut cur_pid: Option<u32> = None;
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix('p') {
-            cur_pid = rest.parse().ok();
-        } else if let Some(rest) = line.strip_prefix('n') {
-            if let Some(pid) = cur_pid {
-                if !rest.is_empty() {
-                    out_map.insert(pid, rest.to_string());
-                }
-            }
-        }
-    }
-    out_map
+    folder_of(pid).is_some_and(|cwd| cwd.starts_with(folder))
 }
 
 /// Get all port aliases.
@@ -604,7 +547,7 @@ pub async fn set_port_alias(
 pub enum PortState {
     /// Nothing listening. Script is not running, or hasn't bound yet.
     Free,
-    /// Listening, and holder is in this script's pid tree / pgid / cwd.
+    /// Listening, and the holder belongs to this script.
     ListeningManaged,
     /// Listening, but holder is an unrelated process. (Conflict if script
     /// is about to start; "stolen" if script is already running.)
@@ -799,17 +742,7 @@ pub async fn check_port_conflicts(
     let (_proj_id, script) = lookup_script(&state, &script_id)
         .await
         .ok_or_else(|| format!("script not found: {script_id}"))?;
-    if script.ports.is_empty() {
-        return Ok(Vec::new());
-    }
-    let listening = list_ports().await?;
-    let ownership = build_port_ownership_cache(&state, &pm, &listening).await;
-    Ok(build_conflicts_with_ownership(
-        &script_id,
-        &script.ports,
-        &listening,
-        &ownership,
-    ))
+    conflicts_for_script(&script_id, &script.ports, &state, &pm).await
 }
 
 /// Return every listening port associated with this script, via the union
@@ -981,6 +914,7 @@ pub(crate) fn build_declared_status(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{server_command, wait_until, Lab};
 
     fn spec(name: &str, number: u16, optional: bool) -> PortSpec {
         PortSpec {
@@ -1110,6 +1044,40 @@ mod tests {
         assert!(owned.contains(&102));
         assert!(owned.contains(&200));
         assert!(!owned.contains(&300));
+    }
+
+    /// A file watcher replaces it: it was listening a moment ago, and has ended since.
+    #[tokio::test]
+    async fn a_worker_that_has_just_ended_does_not_make_the_daemon_somebody_elses() {
+        let lab = Lab::new();
+        let detach = server_command(&lab.report("daemon"), "STAND_IN_BEHIND=daemon");
+        let web = lab.script("web", &format!("{detach}; sleep 30"));
+        lab.pm.spawn(&web, lab.cwd()).await.unwrap();
+        let daemon = lab.server("daemon").await.pid;
+        let mut ps = Command::new("ps");
+        let ps = ps.args(["-ax", "-o", "pid=,ppid=,pgid="]).output().unwrap();
+        let (_, children) = process_ownership_maps(&String::from_utf8_lossy(&ps.stdout));
+        let worker = children[&daemon][0];
+        assert!(wait_until(|| ProcessIdentity::of(worker).is_none()).await);
+
+        let root = PortOwnerRoot {
+            root_pid: lab.pm.list()[0].pid,
+            project_id: "lab".into(),
+            script_id: "web".into(),
+        };
+        let ports = [info(3000, daemon, "node"), info(3001, worker, "node")];
+        let owners = PortOwnershipCache::build(&ports, &[root]);
+
+        assert!(owners.owned_by_script(daemon, "web"));
+    }
+
+    #[test]
+    fn a_worker_that_is_gone_is_not_somebody_elses() {
+        let mut worker = Command::new("true").spawn().unwrap();
+        worker.wait().unwrap();
+        let listening = HashSet::from([worker.id()]);
+
+        assert!(!is_somebody_elses(worker.id(), "web", &listening));
     }
 
     #[test]

@@ -24,7 +24,7 @@ Public roadmap. Internal planning, decision logs, and completed-issue detail are
 - Start-at-login (LaunchAgent)
 - Runtime snapshot IPC + frontend `RuntimeProvider`
 - Backend `runtime://delta` metrics + ports events for lightweight runtime updates
-- Batched runtime port ownership cache for process-tree / cwd matching
+- Batched runtime port ownership cache: a script's process tree and group, and daemons that carry proof of their origin
 - Port ownership v3: backend-owned conflict checks across start / restart / start-all / group / remote paths
 - Frontend visibility-aware polling for dashboard / remote / declared-port hooks
 - LAN remote URL/TLS status display + backend LAN opt-in gate
@@ -38,6 +38,7 @@ Public roadmap. Internal planning, decision logs, and completed-issue detail are
 ## Current
 - **v0.3.0 release — done:** signed and notarized Apple Silicon DMG plus updater artifacts were published on 2026-07-09. GitHub Releases marks v0.3.0 as the latest stable release.
 - **Post-release hardening — in progress:** remote-access fail-closed behavior, bounded WebSocket backpressure, VS Code Webview CSP/safe rendering, complete CI gates, fail-closed release validation, and version/documentation consistency.
+- **Process safety and data loss — done, not released yet:** procman ends only processes it can prove it started, ⌘Q, the menu, the Dock, a log-out and the close button ask before they stop running scripts and give them their stop time, a stopped script stays stopped, and script edits, log history and projects are no longer lost. Details are in the changelog under `Unreleased`.
 - **LAN client trust — done:** Capacitor iOS routes LAN REST/WebSocket through native SHA-256 leaf pinning and fails closed; browser PWA direct LAN is disabled in favor of HTTPS Cloudflare Tunnel; certificate replacement requires explicit re-pairing. Native trust, real localhost pin match/mismatch, mobile policy, server boundary, and unsigned iOS simulator build gates pass.
 - v0.2.0 release hardening — **done** (v0.2.0 shipped signed + notarized via the pipeline: DMG + `.app.tar.gz`/`.sig` + `latest.json`, published 2026-04-25; 7 repo secrets + Developer ID cert + Tauri key all in place).
 
@@ -61,7 +62,7 @@ Outcome of a full-codebase assessment: keep the verified core (race-safe kill, c
 - Session-restore clear lost-update: a clean self-exit racing a same-id respawn is now guarded by a late `is_live` recheck, but full closure needs a generation-aware `mark_running` (LOW; silent, recoverable — one script missing from the next restore prompt).
 - Auto-restart readiness parity: an auto-restart re-enters `spawn_inner` directly, skipping the port-conflict + `depends_on` readiness gate the manual/group/scheduler starts enforce (`ProcessManager` has no `AppState` handle). Restoring it cleanly is a design change — route auto-restart through a config-aware callback rather than the in-`process.rs` path. Deferred (verified-core-adjacent; the existing exponential backoff already self-corrects a bind failure).
 - Optional: persistent global crashed indicator on the dashboard tabs (currently project top bar only); `pid_index` ownership-guarded removal on the retained-crash path (pre-existing, theoretical pid-reuse edge).
-- [x] Rust formatting maintenance — done: all 228 pre-existing positional `format!`/logging arguments inlined (machine-applied `clippy --fix`, tests green) and the temporary `uninlined_format_args` allowance removed, so every Clippy warning is now fatal in CI with no exemptions.
+- [x] Rust formatting maintenance — done: all 228 pre-existing positional `format!`/logging arguments inlined (machine-applied `clippy --fix`, tests green) and the temporary `uninlined_format_args` allowance removed, so every Clippy warning is now fatal in CI, except for the few that the code itself allows.
 - Remote-hardening polish (from the post-release review; all LOW): WS overflow is server-log-only — consider a client-visible drop notice or drop-oldest for `status` events; iOS WS has no keepalive ping against URLSession's 30s idle request timer (JS reconnect masks it — verify on device); native transport binary payloads lack an `isBase64` discriminator; VS Code webview CSP `connect-src` could pin to the configured server origin instead of `http: https: ws: wss:`; verify nonce-locked `style-src` against VS Code's injected default styles in a real webview once; `test-repository-checks.sh` failure cases accept any non-zero exit — grep for the specific error message; release job re-runs the full CI matrix serially before signing (~tens of minutes) — consider requiring CI status on the tagged commit instead.
 
 ## Not planned

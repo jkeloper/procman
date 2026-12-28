@@ -39,6 +39,8 @@ pub struct RuntimeStore {
     /// Set when a flush is pending; another set() call won't schedule a
     /// duplicate flush.
     pending: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    closed: std::sync::atomic::AtomicBool,
 }
 
 impl RuntimeStore {
@@ -73,6 +75,8 @@ impl RuntimeStore {
             path,
             state: Mutex::new(state),
             pending: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            closed: std::sync::atomic::AtomicBool::new(false),
         }))
     }
 
@@ -130,6 +134,19 @@ impl RuntimeStore {
         self.flush_now().await
     }
 
+    /// Keeps the others waiting until it is dropped, as a slow disk does.
+    #[cfg(test)]
+    pub(crate) async fn being_saved(&self) -> tokio::sync::MutexGuard<'_, RuntimeState> {
+        self.state.lock().await
+    }
+
+    /// Nothing is saved from now on. A save that is still due when a test ends would bring back
+    /// the folder that the test has removed.
+    #[cfg(test)]
+    pub(crate) fn close(&self) {
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     fn schedule_flush(self: &Arc<Self>) {
         if self.pending.swap(true, std::sync::atomic::Ordering::SeqCst) {
             return; // Already scheduled.
@@ -153,6 +170,10 @@ impl RuntimeStore {
     }
 
     fn persist_snapshot(&self, snap: &RuntimeState) -> Result<(), ConfigError> {
+        #[cfg(test)]
+        if self.closed.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }

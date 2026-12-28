@@ -47,7 +47,12 @@ export function GroupsPanel({ projects }: Props) {
   async function handleRun(id: string) {
     setBusy(id);
     try {
-      await api.runGroup(id);
+      const result = (await api.runGroup(id)) as Array<
+        Group['members'][number] & { ok: boolean; error?: string | null }
+      >;
+      for (const row of result) {
+        if (!row.ok) toast.error(`${memberLabel(row)}: ${row.error}`);
+      }
     } catch (e: any) {
       toast.error(`Run failed: ${e?.message ?? e}`, {
         label: 'Retry',

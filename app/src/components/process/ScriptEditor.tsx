@@ -84,6 +84,18 @@ export function inferPortFromCommand(cmd: string): number | null {
   return null;
 }
 
+/**
+ * The fields that differ. Only these are saved: the script on screen can be older than
+ * config.yaml, which may be edited elsewhere at any time.
+ */
+function changes<T extends object>(before: T, after: T): Partial<T> {
+  const changed = (key: string) =>
+    JSON.stringify(after[key as keyof T]) !== JSON.stringify(before[key as keyof T]);
+  return Object.fromEntries(
+    Object.entries(after).filter(([key]) => changed(key)),
+  ) as Partial<T>;
+}
+
 export function ScriptEditor({ open, onOpenChange, projectId, existing, onSaved }: Props) {
   const [name, setName] = useState('');
   const [command, setCommand] = useState('');
@@ -203,9 +215,10 @@ export function ScriptEditor({ open, onOpenChange, projectId, existing, onSaved 
       ];
     }
     const envVal = envFile.trim() || null;
+    // Switched off, a schedule keeps its time for later.
     const schedule = scheduleEnabled
-      ? { enabled: true, cron: scheduleCron.trim() }
-      : null;
+      ? { ...existing?.schedule, enabled: true, cron: scheduleCron.trim() }
+      : existing?.schedule ? { ...existing.schedule, enabled: false } : null;
     if (scheduleEnabled && !schedule?.cron) {
       setErr('Schedule cron is required');
       setBusy(false);
@@ -213,7 +226,17 @@ export function ScriptEditor({ open, onOpenChange, projectId, existing, onSaved 
     }
     try {
       if (existing) {
-        await api.updateScript(projectId, existing.id, {
+        const before = {
+          name: existing.name,
+          command: existing.command,
+          autoRestart: existing.auto_restart,
+          autoRestartPolicy: existing.auto_restart_policy,
+          envFile: existing.env_file,
+          ports: existing.ports,
+          dependsOn: existing.depends_on,
+          schedule: existing.schedule,
+        };
+        const after: typeof before = {
           name,
           command,
           autoRestart,
@@ -222,9 +245,10 @@ export function ScriptEditor({ open, onOpenChange, projectId, existing, onSaved 
           ports: effectivePorts,
           dependsOn,
           schedule,
-        });
+        };
+        await api.updateScript(projectId, existing.id, changes(before, after));
       } else {
-        const created = await api.createScript(
+        await api.createScript(
           projectId,
           name,
           command,
@@ -233,15 +257,8 @@ export function ScriptEditor({ open, onOpenChange, projectId, existing, onSaved 
           effectivePorts,
           dependsOn,
           schedule,
+          autoRestartPolicy,
         );
-        // Backend create_script does not yet accept the structured
-        // policy — patch it in immediately so creation + advanced
-        // policy stay a single user action.
-        if (autoRestartPolicy) {
-          await api.updateScript(projectId, created.id, {
-            autoRestartPolicy,
-          });
-        }
       }
       onSaved();
       onOpenChange(false);

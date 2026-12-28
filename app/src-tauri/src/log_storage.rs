@@ -16,33 +16,30 @@
 //     per batch instead of one-per-line.
 //   - **FTS5**: a contentless-ish "logs_fts" external-content virtual table
 //     mirrors the `line` column. Triggers on INSERT/DELETE keep it in sync.
-//   - **Retention**: after each batch we measure the DB file size; if over
-//     100 MB we DELETE the oldest 10% by ts_ms. VACUUM is NOT run — it
-//     requires an exclusive lock and the next insert rebuilds pages anyway.
+//   - **Retention**: after each batch we measure how much of the DB is in use;
+//     while it is over 100 MB we DELETE the oldest 10% and drop them from the
+//     search index. VACUUM is NOT run — it requires an exclusive lock and the
+//     next inserts fill the freed pages anyway, so the file stays at its size.
 //   - **Failure mode**: if the DB init fails at startup, `append()` silently
 //     drops lines. The ring buffer keeps working so the UI is unaffected.
 
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-/// Maximum DB size before we trim oldest rows. Hard ceiling rather than a
-/// soft recommendation: users who dev on laptops don't want a `.db` file
-/// that quietly grows to gigabytes.
+/// How much log data we keep before we trim oldest rows. Users who dev on
+/// laptops don't want a `.db` file that quietly grows to gigabytes.
 const MAX_DB_BYTES: u64 = 100 * 1024 * 1024;
 /// Fraction of rows deleted when we're over `MAX_DB_BYTES`. 10% keeps
 /// retention cheap while giving enough headroom that we're not deleting
 /// on every single batch.
 const RETENTION_TRIM_FRACTION: f64 = 0.10;
-/// Run the (cheap, bounded) post-trim reclaim — WAL truncate + FTS merge — at
-/// most once per this many retention trims. When the DB sits persistently over
-/// `MAX_DB_BYTES`, `enforce_retention` fires on nearly every flush cycle;
-/// without this gate the reclaim would run every cycle instead of amortized.
-const RECLAIM_EVERY_N_TRIMS: u64 = 8;
-static RETENTION_TRIM_COUNT: AtomicU64 = AtomicU64::new(0);
+/// Pages that one merge step of the search index writes, so that a step locks
+/// the DB only for a moment (measured at 100 MB: about 1 ms, the longest 35 ms, and 152 ms on a
+/// busy Mac).
+const MERGE_STEP_PAGES: i64 = 16;
 /// Force a flush at least this often even if the queue is small.
 const FLUSH_INTERVAL: Duration = Duration::from_millis(500);
 /// Flush early when the queue exceeds this many rows — prevents unbounded
@@ -131,7 +128,7 @@ pub fn init(db_path: PathBuf) -> Result<(), String> {
 
     std::thread::Builder::new()
         .name("procman-log-writer".into())
-        .spawn(move || writer_loop(writer, rx))
+        .spawn(move || writer_loop(writer, rx, MAX_DB_BYTES))
         .map_err(|e| format!("spawn writer: {e}"))?;
     Ok(())
 }
@@ -326,7 +323,7 @@ pub fn stats() -> Result<StorageStats, String> {
 }
 
 /// Writer thread entry point. Owns the RW connection and drains the channel.
-fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<LogLineRecord>) {
+fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<LogLineRecord>, max_bytes: u64) {
     let mut buf: Vec<LogLineRecord> = Vec::with_capacity(FLUSH_BATCH_THRESHOLD);
     let mut last_flush = Instant::now();
     loop {
@@ -355,7 +352,7 @@ fn writer_loop(mut conn: Connection, rx: std::sync::mpsc::Receiver<LogLineRecord
                     log::warn!("log_storage: flush failed: {e}");
                 }
                 buf.clear();
-                if let Err(e) = enforce_retention(&mut conn) {
+                if let Err(e) = enforce_retention(&mut conn, max_bytes) {
                     log::warn!("log_storage: retention failed: {e}");
                 }
             }
@@ -387,55 +384,66 @@ fn flush(conn: &mut Connection, batch: &[LogLineRecord]) -> Result<(), String> {
     Ok(())
 }
 
-fn enforce_retention(conn: &mut Connection) -> Result<(), String> {
-    let Some(path) = DB_PATH.get() else {
-        return Ok(());
-    };
-    let bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
-    if bytes <= MAX_DB_BYTES {
-        return Ok(());
+/// Not the size of the file: a delete frees pages inside it for the next rows
+/// and never makes it smaller.
+fn used_bytes(conn: &Connection) -> Result<u64, String> {
+    conn.query_row(
+        "SELECT (page_count - freelist_count) * page_size
+         FROM pragma_page_count, pragma_freelist_count, pragma_page_size",
+        [],
+        |row| row.get::<_, i64>(0),
+    )
+    .map(|bytes| bytes as u64)
+    .map_err(|e| format!("size: {e}"))
+}
+
+/// Drop deleted lines from the search index. Until its segments are merged it
+/// keeps them and a tombstone for each, so a trim would free little and the
+/// next flush would trim again. FTS5's `optimize`, in small steps.
+fn compact_search_index(conn: &Connection) -> rusqlite::Result<()> {
+    // The negative step starts the merge, the others carry on. A step that
+    // changes fewer than two rows had nothing left to do (FTS5 docs, "merge").
+    let mut pages = -MERGE_STEP_PAGES;
+    loop {
+        let before = conn.total_changes();
+        conn.execute(
+            "INSERT INTO logs_fts(logs_fts, rank) VALUES('merge', ?1)",
+            params![pages],
+        )?;
+        if conn.total_changes() - before < 2 {
+            return Ok(());
+        }
+        pages = MERGE_STEP_PAGES;
     }
-    // Delete the oldest fraction of rows. Two-step: pick the cutoff id
-    // (O(1) after COUNT) then DELETE ... WHERE id <= cutoff. This is far
-    // cheaper than `DELETE ... ORDER BY ts_ms LIMIT N` on big tables.
-    let total: i64 = conn
-        .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
-        .map_err(|e| format!("count: {e}"))?;
-    if total <= 0 {
-        return Ok(());
-    }
-    let trim = ((total as f64) * RETENTION_TRIM_FRACTION).ceil() as i64;
-    let trim = trim.max(1);
-    // OFFSET `trim-1` gives the id of the `trim`-th-oldest row; we delete
-    // everything <= that id. If trim > total the subselect returns NULL
-    // and the DELETE removes zero rows (safe).
-    let cutoff: Option<i64> = conn
-        .query_row(
-            "SELECT id FROM logs ORDER BY id ASC LIMIT 1 OFFSET ?1",
-            params![trim - 1],
-            |r| r.get(0),
-        )
-        .ok();
-    if let Some(cutoff) = cutoff {
+}
+
+fn enforce_retention(conn: &mut Connection, max_bytes: u64) -> Result<(), String> {
+    // Once is enough, unless the oldest lines are short and the new ones long.
+    while used_bytes(conn)? > max_bytes {
+        // Delete the oldest fraction of rows. Two-step: pick the cutoff id
+        // (O(1) after COUNT) then DELETE ... WHERE id <= cutoff. This is far
+        // cheaper than `DELETE ... ORDER BY ts_ms LIMIT N` on big tables.
+        let total: i64 = conn
+            .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
+            .map_err(|e| format!("count: {e}"))?;
+        if total <= 0 {
+            return Ok(());
+        }
+        let trim = ((total as f64) * RETENTION_TRIM_FRACTION).ceil() as i64;
+        // OFFSET `trim-1` gives the id of the `trim`-th-oldest row; we delete
+        // everything <= that id.
+        let cutoff: i64 = conn
+            .query_row(
+                "SELECT id FROM logs ORDER BY id ASC LIMIT 1 OFFSET ?1",
+                params![trim - 1],
+                |r| r.get(0),
+            )
+            .map_err(|e| format!("cutoff: {e}"))?;
         conn.execute("DELETE FROM logs WHERE id <= ?1", params![cutoff])
             .map_err(|e| format!("delete: {e}"))?;
-        // After an actual trim, opportunistically reclaim footprint without the
-        // multi-second exclusive-lock stall a full VACUUM/optimize would cause:
-        //   1) checkpoint + truncate the WAL so the -wal file doesn't drift up
-        //      (SQLite auto-checkpoints PASSIVE, but never truncates the file);
-        //   2) BOUNDED FTS5 segment merge ('merge', 16) — incremental, page-
-        //      bounded — to retire the delete-trigger tombstones. (Plain
-        //      'optimize' is a full, write-locking merge — deliberately avoided.)
-        // Amortized: a persistently-over-cap DB trims on nearly every flush, so
-        // run the reclaim only every Nth trim. Both best-effort — a failure here
-        // must never fail the write path.
-        if RETENTION_TRIM_COUNT.fetch_add(1, Ordering::Relaxed) % RECLAIM_EVERY_N_TRIMS == 0 {
-            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
-            let _ = conn.execute(
-                "INSERT INTO logs_fts(logs_fts, rank) VALUES('merge', 16)",
-                [],
-            );
-        }
+        compact_search_index(conn).map_err(|e| format!("merge: {e}"))?;
+        // SQLite auto-checkpoints PASSIVE, but never truncates the -wal file.
+        let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
     }
     // VACUUM is intentionally skipped — it requires an exclusive lock and
     // freed pages are reused by subsequent inserts. A small long-tail of
@@ -514,43 +522,92 @@ mod tests {
         assert!(hits[0].contains("compiled"));
     }
 
+    /// More than twice as many lines as fit, as a dev server writes them over days.
     #[test]
-    fn retention_deletes_oldest_when_over_cap() {
-        // We can't easily make the file exceed 100 MB in a test. Instead
-        // we exercise the manual "trim N oldest" path that enforce_retention
-        // would take once it decided to act.
-        let (mut conn, _tmp) = fresh_conn();
-        let batch: Vec<LogLineRecord> = (0..100)
-            .map(|i| rec(1000 + i, "s1", i as u64, &format!("line-{i}")))
-            .collect();
-        flush(&mut conn, &batch).unwrap();
-        // Trim the oldest 10.
-        let cutoff: i64 = conn
-            .query_row(
-                "SELECT id FROM logs ORDER BY id ASC LIMIT 1 OFFSET 9",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        conn.execute("DELETE FROM logs WHERE id <= ?1", params![cutoff])
-            .unwrap();
-        let remaining: i64 = conn
-            .query_row("SELECT COUNT(*) FROM logs", [], |r| r.get(0))
-            .unwrap();
-        assert_eq!(remaining, 90);
-        // FTS5 delete trigger must have fired — shadow table is in sync.
-        let fts_hits: i64 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM logs_fts WHERE logs_fts MATCH ?1",
-                params!["line-0"],
-                |r| r.get(0),
-            )
-            .unwrap_or(0);
-        // "line-0" appeared in lines 0..9 (deleted) and would *also* match
-        // "line-0*" style prefixes of 10..99; FTS5 exact token match won't
-        // cross the hyphen-numeric boundary so the only tokens left are
-        // "line-10" … "line-99". Expect zero hits for "line-0".
-        assert_eq!(fts_hits, 0);
+    fn a_full_history_keeps_most_lines_and_does_not_grow() {
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        const BATCH: i64 = 500;
+        let (mut conn, tmp) = fresh_conn();
+        let count = |conn: &Connection, sql: &str| -> i64 {
+            conn.query_row(sql, [], |row| row.get(0)).unwrap()
+        };
+        let (mut written, mut rows, mut most, mut fewest) = (0, 0, 0, i64::MAX);
+
+        while written < 50_000 {
+            let batch: Vec<_> = (written..written + BATCH)
+                .map(|n| {
+                    rec(
+                        n,
+                        "web",
+                        n as u64,
+                        &format!("[{n}] GET /api/items/{n} 200 in {} ms", n % 97),
+                    )
+                })
+                .collect();
+            flush(&mut conn, &batch).unwrap();
+            written += BATCH;
+            enforce_retention(&mut conn, LIMIT).unwrap();
+            rows = count(&conn, "SELECT COUNT(*) FROM logs");
+            most = most.max(rows);
+            if rows < most {
+                fewest = fewest.min(rows);
+            }
+        }
+
+        assert!(fewest * 5 >= most * 4, "{fewest} of {most} lines were left");
+        let file = std::fs::metadata(tmp.path().join("logs.db")).unwrap().len();
+        assert!(file * 10 <= LIMIT * 11, "the file grew to {file} bytes");
+        // The oldest lines went, from the search index as well.
+        let newest = written - rows..written;
+        assert_eq!(count(&conn, "SELECT MIN(ts_ms) FROM logs"), newest.start);
+        assert_eq!(count(&conn, "SELECT MAX(ts_ms) FROM logs") + 1, newest.end);
+        let found = "SELECT COUNT(*) FROM logs_fts WHERE logs_fts MATCH 'items'";
+        assert_eq!(count(&conn, found), rows);
+    }
+
+    /// A tenth of the short old lines makes less room than a few long new ones need.
+    #[test]
+    fn long_lines_after_a_history_of_short_ones_do_not_make_the_file_grow() {
+        const LIMIT: u64 = 2 * 1024 * 1024;
+        let (mut conn, tmp) = fresh_conn();
+        let mut write = |lines: i64, line: &dyn Fn(i64) -> String| {
+            let batch: Vec<_> = (0..lines)
+                .map(|n| rec(n, "web", n as u64, &line(n)))
+                .collect();
+            flush(&mut conn, &batch).unwrap();
+            let used = used_bytes(&conn).unwrap();
+            enforce_retention(&mut conn, LIMIT).unwrap();
+            used
+        };
+        while write(1000, &|n| format!("GET /api/items/{n} 200")) <= LIMIT {}
+
+        for _ in 0..20 {
+            write(40, &|n| {
+                format!("{{\"id\":{n},\"stock\":{}}},", n % 7).repeat(400)
+            });
+        }
+
+        let file = std::fs::metadata(tmp.path().join("logs.db")).unwrap().len();
+        assert!(file * 2 <= LIMIT * 3, "the file grew to {file} bytes");
+    }
+
+    /// The way every line takes: through the queue to the writer thread.
+    #[test]
+    fn the_writer_keeps_the_history_at_its_limit() {
+        const LIMIT: u64 = 1024 * 1024;
+        let (conn, tmp) = fresh_conn();
+        let (lines, queue) = std::sync::mpsc::sync_channel(CHANNEL_CAPACITY);
+        let writer = std::thread::spawn(move || writer_loop(conn, queue, LIMIT));
+
+        for n in 0..20_000 {
+            let line = format!("GET /api/items/{n} 200");
+            lines.send(rec(n, "web", n as u64, &line)).unwrap();
+        }
+        drop(lines);
+        writer.join().unwrap();
+
+        let used = used_bytes(&open_conn(&tmp.path().join("logs.db")).unwrap()).unwrap();
+        assert!(used * 2 <= LIMIT * 3, "{used} bytes are in use");
     }
 
     #[test]

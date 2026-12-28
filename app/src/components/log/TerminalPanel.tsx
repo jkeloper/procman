@@ -49,17 +49,17 @@ export function TerminalPanel({ projectId, scriptId, scriptName }: Props) {
     }
   }, [projectId, resizeBackend, scriptId]);
 
-  const stop = useCallback(async () => {
+  const stop = useCallback(async (forGood: boolean) => {
     const id = sessionIdRef.current;
     if (!id) return;
-    await api.killPty(id).catch(() => {});
+    await api.killPty(id, forGood).catch(() => {});
     sessionIdRef.current = null;
     setSession(null);
     setStatus('exited');
   }, []);
 
   const restart = useCallback(async () => {
-    await stop();
+    await stop(false);
     termRef.current?.reset();
     await start();
   }, [start, stop]);
@@ -183,7 +183,7 @@ export function TerminalPanel({ projectId, scriptId, scriptName }: Props) {
           <RotateCcw size={12} />
         </button>
         <button
-          onClick={() => void stop()}
+          onClick={() => void stop(true)}
           className="flex h-5 w-5 items-center justify-center rounded text-log-muted transition-colors hover:bg-foreground/10 hover:text-log-fg"
           title="Stop terminal"
           aria-label="Stop terminal"

@@ -108,7 +108,6 @@ pub async fn delete_project(
     state: tauri::State<'_, Arc<AppState>>,
     pm: tauri::State<'_, ProcessManager>,
 ) -> Result<(), String> {
-    // Kill any running processes belonging to this project's scripts (B4).
     let script_ids: Vec<String> = {
         let guard = state.config.lock().await;
         guard
@@ -118,16 +117,11 @@ pub async fn delete_project(
             .map(|p| p.scripts.iter().map(|s| s.id.clone()).collect())
             .unwrap_or_default()
     };
-    for sid in script_ids {
-        let _ = pm.kill(&sid).await;
-        // WS5: the project (and its scripts) is being deleted — drop each from
-        // the session-restore set so a removed script isn't proposed next launch.
-        pm.runtime_store().mark_running(&sid, false).await;
-    }
 
     // Idempotent delete: if the project is already gone (e.g. removed
     // out-of-band by a config edit), we treat that as success. The
-    // end state is what the user wants.
+    // end state is what the user wants. Saved first, because procman may
+    // quit before the scripts are stopped.
     state
         .mutate(|cfg| {
             cfg.projects.retain(|p| p.id != id);
@@ -137,6 +131,14 @@ pub async fn delete_project(
         })
         .await
         .map_err(|e| e.to_string())?;
+
+    // Kill any running processes belonging to this project's scripts (B4).
+    for sid in script_ids {
+        // WS5: the project (and its scripts) is deleted — drop each from the
+        // session-restore set so a removed script isn't proposed next launch.
+        pm.runtime_store().mark_running(&sid, false).await;
+        let _ = pm.kill(&sid).await;
+    }
     Ok(())
 }
 

@@ -8,6 +8,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { Button } from '@/components/ui/button';
+import { useToast } from '@/components/Toast';
 import { api, type Project } from '@/api/tauri';
 
 interface Props {
@@ -27,6 +28,8 @@ export function RestorePrompt({ projects }: Props) {
   // Without this guard, every reorder / scan / config-changed reload
   // re-triggers the prompt because the `projects` reference changes.
   const checkedRef = useRef(false);
+  const answeredRef = useRef(false);
+  const toast = useToast();
 
   useEffect(() => {
     if (checkedRef.current) return;
@@ -69,33 +72,28 @@ export function RestorePrompt({ projects }: Props) {
     })();
   }, [projects]);
 
-  async function restoreAll() {
-    // Clear before spawning so transient status events don't re-add the
-    // same set. Each successful spawn will re-mark itself via useProcessStatus.
+  async function answer(start: boolean) {
+    // The buttons take another click while the dialog closes.
+    if (answeredRef.current) return;
+    answeredRef.current = true;
+    setOpen(false);
+    // First, because the backend puts each script back into the list that it starts.
     await invoke('clear_last_running').catch(() => {});
+    if (!start) return;
     // WS6 §5: fire all spawns concurrently instead of awaiting each in turn.
     // `items` is already dependency-ordered (dependees first), and the
     // backend gates each spawn on its deps' readiness independently — so a
     // dependent that needs a 30s readiness wait no longer stalls every other
     // independent script behind it.
-    const results = await Promise.allSettled(
-      items.map((it) => api.spawnProcess(it.projectId, it.scriptId)),
-    );
-    results.forEach((r, i) => {
-      if (r.status === 'rejected') {
-        console.error('restore failed for', items[i].label, r.reason);
-      }
-    });
-    setOpen(false);
-  }
-
-  async function dismiss() {
-    await invoke('clear_last_running').catch(() => {});
-    setOpen(false);
+    for (const it of items) {
+      api
+        .spawnProcess(it.projectId, it.scriptId)
+        .catch((e) => toast.error(`${it.label}: ${e?.message ?? e}`));
+    }
   }
 
   return (
-    <Dialog open={open} onOpenChange={(v) => !v && dismiss()}>
+    <Dialog open={open} onOpenChange={(v) => !v && answer(false)}>
       <DialogContent>
         <DialogHeader>
           <DialogTitle>Restore previous session?</DialogTitle>
@@ -113,10 +111,10 @@ export function RestorePrompt({ projects }: Props) {
           </ul>
         </div>
         <DialogFooter>
-          <Button variant="outline" onClick={dismiss}>
+          <Button variant="outline" onClick={() => answer(false)}>
             Not now
           </Button>
-          <Button onClick={restoreAll}>Start all ({items.length})</Button>
+          <Button onClick={() => answer(true)}>Start all ({items.length})</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>

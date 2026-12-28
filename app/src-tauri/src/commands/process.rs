@@ -21,7 +21,7 @@ pub(crate) async fn find_script(
     Some((script, proj.path.clone()))
 }
 
-async fn shutdown_timeout_ms(state: &AppState) -> u64 {
+pub(crate) async fn shutdown_timeout_ms(state: &AppState) -> u64 {
     let guard = state.config.lock().await;
     crate::types::clamp_shutdown_timeout_ms(guard.settings.shutdown_timeout_ms)
 }
@@ -52,6 +52,7 @@ pub async fn spawn_process(
     // S4: wait for dependencies to be reachable before spawning.
     if !script.depends_on.is_empty() {
         wait_for_dependencies(&state, &pm, &script.depends_on).await?;
+        return pm.spawn_unless_live(&script, Some(cwd)).await;
     }
     pm.spawn(&script, Some(cwd)).await
 }
@@ -151,15 +152,14 @@ pub async fn kill_process(
     script_id: String,
     state: tauri::State<'_, Arc<AppState>>,
     pm: tauri::State<'_, ProcessManager>,
-    runtime: tauri::State<'_, Arc<crate::runtime_state::RuntimeStore>>,
 ) -> Result<(), String> {
+    if pm.has_given_up(&script_id) {
+        // "Stop all" cannot tell it from a script that waits for its restart.
+        // Its log is still of use; Dismiss drops it.
+        return Ok(());
+    }
     let timeout_ms = shutdown_timeout_ms(&state).await;
-    let res = pm.kill_with_timeout(&script_id, timeout_ms).await;
-    // WS5: user-explicit stop — drop it from the session-restore set after the
-    // kill completes (kill() itself never touches last_running so restart /
-    // shutdown paths stay intact).
-    runtime.mark_running(&script_id, false).await;
-    res
+    pm.stop_for_good(&script_id, timeout_ms).await
 }
 
 /// v3 고도화 6: Graceful stop. Resolves all scripts that declare
@@ -178,16 +178,15 @@ pub async fn stop_script_graceful(
 ) -> Result<(), String> {
     let dependents = resolve_dependents(&state, &script_id).await?;
     let timeout_ms = shutdown_timeout_ms(&state).await;
-    let res = pm
-        .stop_script_graceful_with_timeout(&script_id, &dependents, timeout_ms)
-        .await;
     // WS5: this stop also tears down the dependent chain — drop every script
-    // it stopped from the session-restore set (user-explicit stop).
+    // it stops from the session-restore set (user-explicit stop). All at once,
+    // because procman may quit before the last one is stopped.
     for dep_id in &dependents {
         runtime.mark_running(dep_id, false).await;
     }
     runtime.mark_running(&script_id, false).await;
-    res
+    pm.stop_script_graceful_with_timeout(&script_id, &dependents, timeout_ms)
+        .await
 }
 
 /// Return every script id whose transitive `depends_on` graph contains
@@ -288,32 +287,4 @@ pub async fn log_snapshot(
         .unwrap_or(LOG_SNAPSHOT_LIMIT_DEFAULT)
         .clamp(1, LOG_SNAPSHOT_LIMIT_MAX);
     Ok(pm.log_tail(&script_id, limit))
-}
-
-#[tauri::command]
-pub async fn clear_log(
-    script_id: String,
-    pm: tauri::State<'_, ProcessManager>,
-) -> Result<(), String> {
-    pm.log_clear(&script_id);
-    Ok(())
-}
-
-/// E1: Kill all running processes and exit the app.
-#[tauri::command]
-pub async fn force_quit(
-    state: tauri::State<'_, Arc<AppState>>,
-    pm: tauri::State<'_, ProcessManager>,
-    pty: tauri::State<'_, crate::commands::pty::PtyManager>,
-    app: tauri::AppHandle,
-) -> Result<(), String> {
-    let timeout_ms = shutdown_timeout_ms(&state).await;
-    // WS9: PTY processes are pm entries, but their I/O sessions live in the
-    // PtyManager. Route PTY stops first (this kills via `pm.kill` AND drops the
-    // I/O reader/writer/buffer), then kill the remaining piped entries. PTY
-    // entries already removed by the first pass are no-ops in the second.
-    pty.kill_all(&pm).await;
-    pm.kill_all_with_timeout(timeout_ms).await;
-    app.exit(0);
-    Ok(())
 }
